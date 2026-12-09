@@ -55,7 +55,7 @@
     "node-cron": "^4.6.0",
     "node-notifier": "^12.0.0",
     "smol-toml": "1.9.1",
-    "tar": "^7.4.3"
+    "tar": "^8.0.2"
   },
   "devDependencies": {
     "@action-validator/cli": "^0.6.0",
