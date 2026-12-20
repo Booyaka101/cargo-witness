@@ -17,10 +17,15 @@ function test(name, fn) {
 // --- severity ---------------------------------------------------------------
 test('severity mapping + maxSeverity', () => {
   assert.strictEqual(severityOf('BUILD_RS_INJECTED'), 'high');
+  assert.strictEqual(severityOf('BUILD_INPUT_DRIFT'), 'high');
+  assert.strictEqual(severityOf('MANIFEST_DRIFT'), 'high');
+  assert.strictEqual(severityOf('MANIFEST_FEATURE_DRIFT'), 'medium');
+  assert.strictEqual(severityOf('ASSET_DRIFT'), 'info');
   assert.strictEqual(severityOf({ flag: 'SOURCE_MODIFIED' }), 'medium');
   assert.strictEqual(severityOf('YANKED'), 'info');
   assert.strictEqual(maxSeverity([{ flag: 'YANKED' }, { flag: 'SOURCE_MODIFIED' }]), 'medium');
   assert.strictEqual(maxSeverity([{ flag: 'YANKED' }, { flag: 'BUILD_RS_INJECTED' }]), 'high');
+  assert.strictEqual(maxSeverity([{ flag: 'ASSET_DRIFT' }]), 'info');
   assert.strictEqual(maxSeverity([]), null);
 });
 

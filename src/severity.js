@@ -13,12 +13,16 @@ const SEVERITY = {
   BUILD_RS_INJECTED: 'high',
   DEP_INJECTED: 'high',      // dependency in the artifact manifest, absent from git (arrayref 0.3.10)
   BUILD_RS_MODIFIED: 'high',
+  BUILD_INPUT_DRIFT: 'high', // non-Rust build/include input absent or modified relative to git
+  MANIFEST_DRIFT: 'high',    // semantic Cargo.toml drift (build/proc-macro/links/dep source)
   BINARY_NOT_IN_GIT: 'high',
   VERSION_REMOVED: 'high',   // crates.io deleted this version (the arrayref response)
   CRATE_REMOVED: 'high',     // crates.io no longer serves the crate at all
   SOURCE_MODIFIED: 'medium',
   FILE_NOT_IN_GIT: 'medium',
+  MANIFEST_FEATURE_DRIFT: 'medium', // Cargo.toml [features] added or extended in the artifact
   PUBLISH_AGE: 'medium',     // pinned version younger than the configured threshold
+  ASSET_DRIFT: 'info',       // unreferenced non-Rust build/script asset differs from git
   VCS_MISMATCH: 'info',      // self-reported commit ≠ attested commit
   TRUSTED_PUBLISH: 'info',   // positive: published via OIDC Trusted Publishing
   YANKED: 'info',

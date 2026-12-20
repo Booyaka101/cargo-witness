@@ -5,6 +5,7 @@ const { spawnSync } = require('child_process');
 const path = require('path');
 
 const files = [
+  'build-inputs.test.js',
   'differ.test.js',
   'manifest.test.js',
   'publish-age.test.js',

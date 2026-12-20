@@ -1,5 +1,8 @@
 'use strict';
 const { severityOf, isSuspicious } = require('./severity');
+const {
+  AUTO_GENERATED, BINARY_EXTS, normalizeSource, isDocFile, isBuildInputExt,
+} = require('./build-inputs');
 
 /**
  * STEP 5 — Differ.
@@ -18,24 +21,18 @@ const { severityOf, isSuspicious } = require('./severity');
  * @param {Map<string,string>} crateFiles  path (WITH prefix) -> git blob sha
  * @param {Map<string,string>|null} gitFiles  repo path -> git blob sha (or null)
  * @param {string} prefix  the `{name}-{version}/` prefix to strip
- * @param {{knownPrefix?:string}} [opts]  authoritative path_in_vcs from
- *        .cargo_vcs_info.json; when given, used directly instead of heuristics.
+ * @param {{
+ *   knownPrefix?:string,
+ *   buildInputs?:Map<string,{kind:string,from:string}>|Set<string>,
+ *   buildScript?:string|null
+ * }} [opts]
  * @returns {{
  *   status:string, flags:Array, gitPrefix?:string, confidence?:number,
  *   hasBuildRs?:boolean, buildRsInGit?:boolean,
- *   contentSuspects?:Array<{rel:string, isBuildRs:boolean}>, truncated?:boolean
+ *   contentSuspects?:Array<{rel:string, isBuildRs:boolean, isBuildInput?:boolean, isAsset?:boolean, binary?:boolean, buildInput?:object}>,
+ *   truncated?:boolean
  * }}
  */
-
-const AUTO_GENERATED = new Set([
-  'Cargo.toml',
-  '.cargo_vcs_info.json',
-  '.cargo-ok',
-  'Cargo.toml.orig',
-  'Cargo.lock',
-]);
-
-const BINARY_EXTS = ['.so', '.dll', '.exe', '.dylib', '.wasm', '.a', '.lib', '.o'];
 
 function diff(crateFiles, gitFiles, prefix, opts = {}) {
   if (!gitFiles) return { status: 'NO_GIT_TAG', flags: [] };
@@ -46,6 +43,11 @@ function diff(crateFiles, gitFiles, prefix, opts = {}) {
     const rel = f.startsWith(prefix) ? f.slice(prefix.length) : f;
     if (rel) relCrate.set(rel, sha);
   }
+
+  const buildScript = opts.buildScript !== undefined ? opts.buildScript : 'build.rs';
+  const buildInputs = opts.buildInputs || null;
+  const isBuildInput = (rel) => !!(buildInputs && typeof buildInputs.has === 'function' && buildInputs.has(rel));
+  const buildInputMeta = (rel) => (buildInputs && typeof buildInputs.get === 'function' ? buildInputs.get(rel) : null);
 
   // If .cargo_vcs_info.json gave us the authoritative subdirectory, use it
   // directly (still scoring it, so a mismatched repo/commit is caught). Else
@@ -62,13 +64,15 @@ function diff(crateFiles, gitFiles, prefix, opts = {}) {
   const inGit = (rel) => gitFiles.has(gitKey(rel));
   const gitSha = (rel) => gitFiles.get(gitKey(rel));
 
+  const hasBuildRs = !!(buildScript && relCrate.has(buildScript));
+
   if (confidence < 0.5) {
     return {
       status: 'NO_GIT_TAG',
       flags: [],
       gitPrefix,
       confidence: round(confidence),
-      hasBuildRs: relCrate.has('build.rs'),
+      hasBuildRs,
       buildRsInGit: false,
       contentSuspects: [],
       note: 'crate files could not be confidently located within the git tree',
@@ -78,34 +82,57 @@ function diff(crateFiles, gitFiles, prefix, opts = {}) {
   const truncated = !!gitFiles.truncated;
   const flags = [];
   const contentSuspects = [];
-  const hasBuildRs = relCrate.has('build.rs');
-  const buildRsInGit = hasBuildRs ? inGit('build.rs') : false;
+  const buildRsInGit = hasBuildRs ? inGit(buildScript) : false;
 
   // A truncated tree can't prove a file is absent, so we suppress absence-based
   // flags (INJECTED / NOT_IN_GIT) and only trust checksum + present-file content.
   if (!truncated) {
-    if (hasBuildRs && !buildRsInGit) pushFlag(flags, 'BUILD_RS_INJECTED', 'build.rs');
+    if (hasBuildRs && !buildRsInGit) pushFlag(flags, 'BUILD_RS_INJECTED', buildScript);
 
     for (const [rel] of relCrate) {
-      if (AUTO_GENERATED.has(rel)) continue;
+      if (AUTO_GENERATED.has(rel) || rel === buildScript) continue;
+      if (inGit(rel)) continue;
       const lower = rel.toLowerCase();
-      if (BINARY_EXTS.some((e) => lower.endsWith(e)) && !inGit(rel)) {
+      if (BINARY_EXTS.some((e) => lower.endsWith(e))) {
         pushFlag(flags, 'BINARY_NOT_IN_GIT', rel);
-      } else if (lower.endsWith('.rs') && rel !== 'build.rs' && !inGit(rel)) {
+      } else if (lower.endsWith('.rs')) {
         // A Rust source file present in the artifact but absent from git.
         pushFlag(flags, 'FILE_NOT_IN_GIT', rel);
+      } else if (isBuildInput(rel)) {
+        const meta = buildInputMeta(rel);
+        const via = meta ? ` referenced by ${meta.from} (${meta.kind})` : '';
+        pushFlag(flags, 'BUILD_INPUT_DRIFT', rel, `build input${via} is present in the published crate but absent from git`);
+      } else if (!isDocFile(rel) && isBuildInputExt(rel)) {
+        pushFlag(flags, 'ASSET_DRIFT', rel,
+          'non-Rust build/script file present in the published crate but absent from git (not statically linked from build.rs)');
       }
     }
   }
 
-  // Content divergence via blob-sha: shared .rs files whose sha differs. The
-  // scanner confirms each (normalised content) before flagging, to avoid
-  // line-ending false positives.
+  // Content divergence via blob-sha across all non-AUTO_GENERATED files.
+  // The scanner confirms text files (normalised content) before flagging to
+  // avoid line-ending false positives; binary build inputs diverge directly.
   for (const [rel, sha] of relCrate) {
-    if (!rel.toLowerCase().endsWith('.rs')) continue;
+    if (AUTO_GENERATED.has(rel)) continue;
     if (!inGit(rel)) continue;
     const g = gitSha(rel);
-    if (g && g !== sha) contentSuspects.push({ rel, isBuildRs: rel === 'build.rs' });
+    if (!g || g === sha) continue;
+
+    const lower = rel.toLowerCase();
+    const isBinary = BINARY_EXTS.some((e) => lower.endsWith(e));
+    if (rel === buildScript) {
+      contentSuspects.push({ rel, isBuildRs: true });
+    } else if (lower.endsWith('.rs')) {
+      contentSuspects.push({ rel, isBuildRs: false });
+    } else if (isBuildInput(rel)) {
+      contentSuspects.push({
+        rel, isBuildRs: false, isBuildInput: true,
+        buildInput: buildInputMeta(rel) || undefined,
+        binary: isBinary,
+      });
+    } else if (!isDocFile(rel) && (isBuildInputExt(rel) || isBinary)) {
+      contentSuspects.push({ rel, isBuildRs: false, isAsset: true, binary: isBinary });
+    }
   }
 
   return {
@@ -168,14 +195,6 @@ function scoreComparable(prefix, comparable, gitFiles) {
 /** Score how well the crate's files match the git tree at a specific prefix. */
 function scoreAt(prefix, relCrate, gitFiles) {
   return scoreComparable(prefix, comparableFiles(relCrate), gitFiles);
-}
-
-/**
- * Normalise source text for content comparison so benign line-ending /
- * trailing-newline differences never produce false MODIFIED alerts.
- */
-function normalizeSource(text) {
-  return String(text).replace(/\r\n/g, '\n').replace(/\s+$/g, '');
 }
 
 function round(n) {

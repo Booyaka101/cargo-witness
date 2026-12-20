@@ -135,5 +135,72 @@ test('resolveGitPrefix locates nested crate root', () => {
   assert.ok(confidence >= 0.66, `confidence=${confidence}`);
 });
 
+test('injected non-Rust build input (.c / .sh / include_bytes!) -> BUILD_INPUT_DRIFT (high)', () => {
+  const c = crate('foo', '1.0.0', {
+    'Cargo.toml': 'x', 'src/lib.rs': 'A', 'src/a.rs': 'A1', 'src/b.rs': 'B1', 'build.rs': 'B',
+    'csrc/evil.c': 'int evil(){}', 'scripts/drop.sh': 'curl bad', 'src/payload.bin': 'BIN',
+  });
+  const g = git({ 'Cargo.toml': 'x', 'src/lib.rs': 'A', 'src/a.rs': 'A1', 'src/b.rs': 'B1', 'build.rs': 'B' });
+  const buildInputs = new Map([
+    ['csrc/evil.c', { kind: 'cc::Build', from: 'build.rs' }],
+    ['scripts/drop.sh', { kind: 'Command::new', from: 'build.rs' }],
+    ['src/payload.bin', { kind: 'include_bytes!', from: 'src/lib.rs' }],
+  ]);
+  const r = diff(c, g, 'foo-1.0.0/', { buildInputs });
+  assert.strictEqual(r.status, 'SUSPICIOUS');
+  const drift = r.flags.filter((f) => f.flag === 'BUILD_INPUT_DRIFT');
+  assert.deepStrictEqual(drift.map((f) => f.file).sort(), ['csrc/evil.c', 'scripts/drop.sh', 'src/payload.bin']);
+  assert.ok(drift.every((f) => f.severity === 'high'));
+});
+
+test('shared non-Rust build input with differing sha -> contentSuspect (isBuildInput)', () => {
+  const c = crate('foo', '1.0.0', {
+    'Cargo.toml': 'x', 'src/lib.rs': 'A', 'build.rs': 'B', 'csrc/helper.c': 'EVIL',
+  });
+  const g = git({
+    'Cargo.toml': 'x', 'src/lib.rs': 'A', 'build.rs': 'B', 'csrc/helper.c': 'GOOD',
+  });
+  const buildInputs = new Map([['csrc/helper.c', { kind: 'cc::Build', from: 'build.rs' }]]);
+  const r = diff(c, g, 'foo-1.0.0/', { buildInputs });
+  assert.strictEqual(r.contentSuspects.length, 1);
+  assert.strictEqual(r.contentSuspects[0].rel, 'csrc/helper.c');
+  assert.strictEqual(r.contentSuspects[0].isBuildInput, true);
+});
+
+test('benign doc / README / LICENSE delta stays completely quiet (CLEAN, no suspects)', () => {
+  const c = crate('foo', '1.0.0', {
+    'Cargo.toml': 'x', 'src/lib.rs': 'A', 'README.md': 'updated readme',
+    'LICENSE-MIT': 'copied from workspace', 'docs/guide.md': 'new doc',
+  });
+  const g = git({ 'Cargo.toml': 'x', 'src/lib.rs': 'A', 'README.md': 'original readme' });
+  const r = diff(c, g, 'foo-1.0.0/');
+  assert.strictEqual(r.status, 'CLEAN', JSON.stringify(r));
+  assert.strictEqual(r.flags.length, 0, JSON.stringify(r.flags));
+  assert.strictEqual(r.contentSuspects.length, 0, JSON.stringify(r.contentSuspects));
+});
+
+test('unreferenced non-Rust script absent from git -> ASSET_DRIFT (info, stays CLEAN)', () => {
+  const c = crate('foo', '1.0.0', {
+    'Cargo.toml': 'x', 'src/lib.rs': 'A', 'scripts/unused.sh': '#!/bin/sh\necho hi\n',
+  });
+  const g = git({ 'Cargo.toml': 'x', 'src/lib.rs': 'A' });
+  const r = diff(c, g, 'foo-1.0.0/');
+  assert.strictEqual(r.status, 'CLEAN', JSON.stringify(r));
+  assert.strictEqual(r.flags.length, 1);
+  assert.strictEqual(r.flags[0].flag, 'ASSET_DRIFT');
+  assert.strictEqual(r.flags[0].severity, 'info');
+});
+
+test('custom buildScript absent from git -> BUILD_RS_INJECTED without duplicate FILE_NOT_IN_GIT', () => {
+  const c = crate('foo', '1.0.0', {
+    'Cargo.toml': 'x', 'src/lib.rs': 'A', 'scripts/my_build.rs': 'fn main(){}',
+  });
+  const g = git({ 'Cargo.toml': 'x', 'src/lib.rs': 'A' });
+  const r = diff(c, g, 'foo-1.0.0/', { buildScript: 'scripts/my_build.rs' });
+  assert.strictEqual(r.status, 'SUSPICIOUS');
+  assert.deepStrictEqual(flagNames(r), ['BUILD_RS_INJECTED']);
+  assert.strictEqual(r.flags[0].file, 'scripts/my_build.rs');
+});
+
 console.log(`\n${passed} assertions passed.`);
 console.log(process.exitCode ? 'SOME TESTS FAILED' : 'ALL TESTS PASSED');
