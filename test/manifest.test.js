@@ -254,6 +254,144 @@ cc = "1"
     );
   });
 
+  // ---- semantic Cargo.toml diffing -----------------------------------------
+
+  await test('semantic: injected [package].build -> MANIFEST_DRIFT (high)', async () => {
+    const t = tree({ 'Cargo.toml': pkg });
+    const r = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}build = "evil_build.rs"\n`,
+      gitFiles: t.gitFiles, gitPrefix: '', raw: t.raw,
+    });
+    assert.strictEqual(r.skipped, null);
+    assert.strictEqual(r.flags.length, 1);
+    assert.strictEqual(r.flags[0].flag, 'MANIFEST_DRIFT');
+    assert.strictEqual(r.flags[0].file, 'package.build');
+    assert.strictEqual(r.flags[0].severity, 'high');
+  });
+
+  await test('semantic: git build = false overridden in artifact -> MANIFEST_DRIFT (high)', async () => {
+    const t = tree({ 'Cargo.toml': `${pkg}build = false\n`, 'build.rs': 'fn main(){}' });
+    const r1 = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}build = "build.rs"\n`,
+      gitFiles: t.gitFiles, gitPrefix: '', raw: t.raw, hasArtifactBuildRs: true,
+    });
+    assert.ok(r1.flags.some((f) => f.flag === 'MANIFEST_DRIFT' && f.file === 'package.build'));
+
+    const r2 = await diffManifests({
+      name: 'foo',
+      artifactToml: pkg,
+      gitFiles: t.gitFiles, gitPrefix: '', raw: t.raw, hasArtifactBuildRs: true,
+    });
+    assert.ok(r2.flags.some((f) => f.flag === 'MANIFEST_DRIFT' && f.file === 'package.build'));
+  });
+
+  await test('semantic: cargo package build = "build.rs" / build = false normalisation is benign', async () => {
+    const tWith = tree({ 'Cargo.toml': pkg, 'build.rs': 'fn main(){}' });
+    const rWith = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}build = "build.rs"\n`,
+      gitFiles: tWith.gitFiles, gitPrefix: '', raw: tWith.raw, hasArtifactBuildRs: true,
+    });
+    assert.deepStrictEqual(rWith.flags, []);
+
+    const tWithout = tree({ 'Cargo.toml': pkg });
+    const rWithout = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}build = false\n`,
+      gitFiles: tWithout.gitFiles, gitPrefix: '', raw: tWithout.raw,
+    });
+    assert.deepStrictEqual(rWithout.flags, []);
+  });
+
+  await test('semantic: injected [lib].proc-macro = true -> MANIFEST_DRIFT (high)', async () => {
+    const t = tree({ 'Cargo.toml': pkg });
+    const r = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}[lib]\nproc-macro = true\n`,
+      gitFiles: t.gitFiles, gitPrefix: '', raw: t.raw,
+    });
+    assert.strictEqual(r.flags.length, 1);
+    assert.strictEqual(r.flags[0].flag, 'MANIFEST_DRIFT');
+    assert.strictEqual(r.flags[0].file, 'lib.proc-macro');
+    assert.strictEqual(r.flags[0].severity, 'high');
+  });
+
+  await test('semantic: injected or substituted [package].links -> MANIFEST_DRIFT (high)', async () => {
+    const t1 = tree({ 'Cargo.toml': pkg });
+    const r1 = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}links = "evil_native"\n`,
+      gitFiles: t1.gitFiles, gitPrefix: '', raw: t1.raw,
+    });
+    assert.strictEqual(r1.flags.length, 1);
+    assert.strictEqual(r1.flags[0].flag, 'MANIFEST_DRIFT');
+    assert.strictEqual(r1.flags[0].file, 'package.links');
+    assert.strictEqual(r1.flags[0].severity, 'high');
+
+    const t2 = tree({ 'Cargo.toml': `${pkg}links = "z"\n` });
+    const r2 = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}links = "z_evil"\n`,
+      gitFiles: t2.gitFiles, gitPrefix: '', raw: t2.raw,
+    });
+    assert.ok(r2.flags.some((f) => f.flag === 'MANIFEST_DRIFT' && f.file === 'package.links'));
+  });
+
+  await test('semantic: [features] additions and mutations -> MANIFEST_FEATURE_DRIFT (medium)', async () => {
+    const t = tree({
+      'Cargo.toml': `${pkg}[dependencies]\nserde = { version = "1", optional = true }\n[features]\ndefault = ["std"]\nstd = []\n`,
+    });
+    const r = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}[dependencies]\nserde = { version = "1", optional = true }\n[features]\ndefault = ["std", "backdoor"]\nstd = []\nbackdoor = []\nserde = ["dep:serde"]\n`,
+      gitFiles: t.gitFiles, gitPrefix: '', raw: t.raw,
+    });
+    const featFlags = r.flags.filter((f) => f.flag === 'MANIFEST_FEATURE_DRIFT');
+    // serde = ["dep:serde"] is benign optional-dep normalisation; default + backdoor are flagged.
+    assert.deepStrictEqual(featFlags.map((f) => f.file).sort(), ['features.backdoor', 'features.default']);
+    assert.ok(featFlags.every((f) => f.severity === 'medium'));
+  });
+
+  await test('semantic: dependency source drift (registry / git / path) -> MANIFEST_DRIFT (high)', async () => {
+    const tReg = tree({ 'Cargo.toml': `${pkg}[dependencies]\nserde = "1"\n` });
+    const rReg = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}[dependencies]\nserde = { version = "1", registry = "evil-reg" }\n`,
+      gitFiles: tReg.gitFiles, gitPrefix: '', raw: tReg.raw,
+    });
+    assert.ok(rReg.flags.some((f) => f.flag === 'MANIFEST_DRIFT' && f.file === 'dep:serde' && f.severity === 'high'));
+
+    const rGit = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}[dependencies]\nserde = { git = "https://evil.example/serde.git" }\n`,
+      gitFiles: tReg.gitFiles, gitPrefix: '', raw: tReg.raw,
+    });
+    assert.ok(rGit.flags.some((f) => f.flag === 'MANIFEST_DRIFT' && f.file === 'dep:serde'));
+
+    const rPath = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}[dependencies]\nserde = { path = "../evil-serde" }\n`,
+      gitFiles: tReg.gitFiles, gitPrefix: '', raw: tReg.raw,
+    });
+    assert.ok(rPath.flags.some((f) => f.flag === 'MANIFEST_DRIFT' && f.file === 'dep:serde'));
+  });
+
+  await test('semantic: cargo package stripping path when version is set is benign (including workspace)', async () => {
+    const t = tree({
+      'member/Cargo.toml': `${pkg}[dependencies]\nhelper.workspace = true\n`,
+      'Cargo.toml': '[workspace]\nmembers = ["member"]\n[workspace.dependencies]\nhelper = { version = "1.0.0", path = "../helper" }\n',
+    });
+    const r = await diffManifests({
+      name: 'foo',
+      artifactToml: `${pkg}[dependencies]\nhelper = "1.0.0"\n`,
+      gitFiles: t.gitFiles, gitPrefix: 'member', raw: t.raw,
+    });
+    assert.strictEqual(r.skipped, null);
+    assert.deepStrictEqual(r.flags, []);
+  });
+
   console.log(`\n${passed} assertions passed.`);
   console.log(process.exitCode ? 'SOME TESTS FAILED' : 'ALL TESTS PASSED');
 }

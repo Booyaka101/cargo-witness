@@ -1,10 +1,10 @@
 'use strict';
-const fs = require('fs');
 const path = require('path');
 const { parseCargoLock, isCratesIoSource } = require('./cargo-lock');
 const { fetchCrate, fetchCrateMeta } = require('./fetcher');
 const { fetchGitTree } = require('./git-tree');
-const { diff, normalizeSource, pushFlag } = require('./differ');
+const { diff, pushFlag } = require('./differ');
+const { scanCrateBuildInputs, confirmContentSuspects } = require('./build-inputs');
 const { diffManifests } = require('./manifest');
 const { isSuspicious, severityOf } = require('./severity');
 const { applyAllowlist } = require('./allowlist');
@@ -363,27 +363,41 @@ async function compareArtifact(p, ctx, meta, age) {
       }
     }
 
+    // Scan build.rs (or custom [package].build), Cargo.toml, and include_*!
+    // macros to locate non-Rust build inputs before diffing.
+    const crateRoot = path.join(crate.dir, `${p.name}-${p.version}`);
+    const { buildInputs, buildScript, artifactToml } = scanCrateBuildInputs(
+      crateRoot, crate.crateFiles, crate.prefix
+    );
+
     // path_in_vcs from .cargo_vcs_info.json is authoritative when present.
-    const diffOpts = crate.vcsInfo ? { knownPrefix: crate.vcsInfo.pathInVcs } : {};
+    const diffOpts = {
+      ...(crate.vcsInfo ? { knownPrefix: crate.vcsInfo.pathInVcs } : {}),
+      buildInputs,
+      buildScript,
+    };
     const result = diff(crate.crateFiles, gt.gitFiles, crate.prefix, diffOpts);
     // The age finding leads: it is already decided, and it is what a reader
     // needs first when it lands next to a divergence flag.
     let flags = [...(age ? age.flags : []), ...result.flags];
 
-    // Manifest lane: dependency NAMES declared in the artifact's Cargo.toml but
-    // absent from the git-side manifest (DEP_INJECTED — the arrayref@0.3.10
-    // pattern). Only runs when the crate was confidently located in a full
-    // tree; every unknown inside suppresses and records the reason.
+    // Manifest lane: semantic Cargo.toml diff (DEP_INJECTED, dependency source
+    // drift, [package].build, [lib].proc-macro, [package].links, [features]).
+    // Only runs when the crate was confidently located in a full tree; every
+    // unknown inside suppresses and records the reason.
     let manifest = null;
     if (!state.gitRateLimited && gt.provider && result.status !== 'NO_GIT_TAG') {
       try {
-        const artifactToml = fs.readFileSync(
-          path.join(crate.dir, `${p.name}-${p.version}`, 'Cargo.toml'), 'utf8');
-        manifest = await diffManifests({
-          name: p.name, artifactToml, gitFiles: gt.gitFiles, gitPrefix: result.gitPrefix,
-          raw: (fp) => cachedBlob(gt, fp, blobCache),
-        });
-        flags.push(...manifest.flags);
+        if (artifactToml == null) {
+          manifest = { flags: [], skipped: 'artifact has no Cargo.toml' };
+        } else {
+          manifest = await diffManifests({
+            name: p.name, artifactToml, gitFiles: gt.gitFiles, gitPrefix: result.gitPrefix,
+            raw: (fp) => cachedBlob(gt, fp, blobCache),
+            hasArtifactBuildRs: crate.crateFiles.has(`${crate.prefix}build.rs`),
+          });
+          flags.push(...manifest.flags);
+        }
       } catch (e) {
         if (e.rateLimited) state.gitRateLimited = true;
         manifest = { flags: [], skipped: e.rateLimited ? 'git host rate limited' : e.message };
@@ -408,23 +422,18 @@ async function compareArtifact(p, ctx, meta, age) {
     // YANKED — advisory.
     if (crate.yanked) pushFlag(flags, 'YANKED', null);
 
-    // Confirm content-diff suspects (build.rs + source .rs) with normalised
-    // content, so line-ending noise never triggers a MODIFIED flag.
-    if (!state.gitRateLimited && gt.provider && result.contentSuspects) {
-      for (const s of result.contentSuspects) {
-        try {
-          const localPath = path.join(crate.dir, `${p.name}-${p.version}`, s.rel);
-          const local = fs.readFileSync(localPath, 'utf8');
-          const gitPath = result.gitPrefix ? `${result.gitPrefix}/${s.rel}` : s.rel;
-          const remote = await cachedBlob(gt, gitPath, blobCache);
-          if (remote != null && normalizeSource(remote) !== normalizeSource(local)) {
-            pushFlag(flags, s.isBuildRs ? 'BUILD_RS_MODIFIED' : 'SOURCE_MODIFIED', s.rel);
-          }
-        } catch (e) {
-          if (e.rateLimited) state.gitRateLimited = true;
-          // else: leave unconfirmed (non-fatal)
-        }
-      }
+    // Confirm content-diff suspects (build.rs, source .rs, reachable build
+    // inputs, and unreferenced script/native assets) with normalised text or
+    // binary blob-SHA verification.
+    if (!state.gitRateLimited && gt.provider && result.contentSuspects && result.contentSuspects.length > 0) {
+      const { confirmed, rateLimited } = await confirmContentSuspects({
+        suspects: result.contentSuspects,
+        crateRoot,
+        gitPrefix: result.gitPrefix,
+        fetchRemote: (fp) => cachedBlob(gt, fp, blobCache),
+      });
+      if (rateLimited) state.gitRateLimited = true;
+      for (const c of confirmed) pushFlag(flags, c.flag, c.suspect.rel, c.detail);
     }
 
     flags = suppress(ctx, p.name, p.version, flags);

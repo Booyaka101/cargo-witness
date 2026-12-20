@@ -1,9 +1,9 @@
 'use strict';
-const fs = require('fs');
 const path = require('path');
 const { fetchCrate, fetchCrateMeta } = require('./fetcher');
 const { fetchGitTree } = require('./git-tree');
-const { diff, normalizeSource } = require('./differ');
+const { diff, pushFlag } = require('./differ');
+const { scanCrateBuildInputs, confirmContentSuspects } = require('./build-inputs');
 const { diffManifests } = require('./manifest');
 const { severityOf, isSuspicious } = require('./severity');
 const { evaluatePublishAge, isExcluded, formatAge, formatStamp, KEY } = require('./publish-age');
@@ -62,20 +62,29 @@ async function inspectDiff(name, version, { log = console.log, publishAge = null
       `tag ${tree.ref}`;
     log(`${C.dim}source: ${tree.host} ${tree.owner}/${tree.repo} @ ${anchor}${C.reset}\n`);
 
-    const knownPrefix = crate.vcsInfo ? { knownPrefix: crate.vcsInfo.pathInVcs } : {};
-    const result = diff(crate.crateFiles, tree.gitFiles, crate.prefix, knownPrefix);
+    const crateRoot = path.join(crate.dir, `${name}-${version}`);
+    const { buildInputs, buildScript, artifactToml } = scanCrateBuildInputs(
+      crateRoot, crate.crateFiles, crate.prefix
+    );
+    const diffOpts = {
+      ...(crate.vcsInfo ? { knownPrefix: crate.vcsInfo.pathInVcs } : {}),
+      buildInputs,
+      buildScript,
+    };
+    const result = diff(crate.crateFiles, tree.gitFiles, crate.prefix, diffOpts);
 
-    // Manifest lane: dependency names in the artifact's Cargo.toml vs git's.
+    // Manifest lane: semantic Cargo.toml comparison vs git.
     let manifest;
     if (result.status === 'NO_GIT_TAG') {
       manifest = { flags: [], skipped: result.note || 'crate could not be located in the git tree' };
+    } else if (artifactToml == null) {
+      manifest = { flags: [], skipped: 'artifact has no Cargo.toml' };
     } else {
       try {
-        const artifactToml = fs.readFileSync(
-          path.join(crate.dir, `${name}-${version}`, 'Cargo.toml'), 'utf8');
         manifest = await diffManifests({
           name, artifactToml, gitFiles: tree.gitFiles, gitPrefix: result.gitPrefix,
           raw: (fp) => tree.provider.raw(tree.ref, fp),
+          hasArtifactBuildRs: crate.crateFiles.has(`${crate.prefix}build.rs`),
         });
       } catch (e) {
         manifest = { flags: [], skipped: e.message };
@@ -83,38 +92,43 @@ async function inspectDiff(name, version, { log = console.log, publishAge = null
     }
     const flags = [...result.flags, ...manifest.flags];
 
-    if (flags.length === 0 && (!result.contentSuspects || result.contentSuspects.length === 0)) {
+    const { confirmed } = await confirmContentSuspects({
+      suspects: result.contentSuspects,
+      crateRoot,
+      gitPrefix: result.gitPrefix,
+      fetchRemote: (fp) => tree.provider.raw(tree.ref, fp),
+    });
+
+    if (flags.length === 0 && confirmed.length === 0) {
       if (manifest.skipped) log(`${C.dim}manifest comparison skipped: ${manifest.skipped}${C.reset}`);
       log(`${C.green}No divergence: every published file matches the source.${C.reset}`);
       return { status: result.status };
     }
 
-    // Absence-based flags.
+    // Absence-based and manifest flags.
     for (const f of flags) {
       const col = severityOf(f) === 'high' ? C.red : severityOf(f) === 'medium' ? C.yellow : C.cyan;
       log(`${col}● ${f.flag}${f.file ? ` ${f.file}` : ''}${C.reset}`);
+      if (f.detail) log(`${C.dim}  ${f.detail}${C.reset}`);
     }
     if (manifest.skipped) {
       log(`${C.dim}manifest comparison skipped: ${manifest.skipped}${C.reset}`);
-    } else if (manifest.flags.length > 0) {
+    } else if (manifest.flags.some((f) => f.flag === 'DEP_INJECTED')) {
       printDepSets(manifest, log);
     }
 
-    // Content diffs for confirmed-different .rs files.
-    for (const s of result.contentSuspects || []) {
-      const localPath = path.join(crate.dir, `${name}-${version}`, s.rel);
-      let local = '';
-      try { local = fs.readFileSync(localPath, 'utf8'); } catch { continue; }
-      const gitPath = result.gitPrefix ? `${result.gitPrefix}/${s.rel}` : s.rel;
-      let remote = null;
-      try { remote = await tree.provider.raw(tree.ref, gitPath); } catch { /* ignore */ }
-      if (remote == null) continue;
-      if (normalizeSource(remote) === normalizeSource(local)) continue; // benign (line endings)
-
-      const flag = s.isBuildRs ? 'BUILD_RS_MODIFIED' : 'SOURCE_MODIFIED';
-      log(`\n${C.bold}${s.isBuildRs ? C.red : C.yellow}▼ ${flag}: ${s.rel}${C.reset}`);
-      log(`${C.dim}  (− source / + published)${C.reset}`);
-      printUnifiedDiff(remote, local, log);
+    // Content diffs for confirmed-different files (Rust sources + build inputs).
+    for (const c of confirmed) {
+      const col = severityOf(c.flag) === 'high' ? C.red : severityOf(c.flag) === 'medium' ? C.yellow : C.cyan;
+      log(`\n${C.bold}${col}▼ ${c.flag}: ${c.suspect.rel}${C.reset}`);
+      if (c.detail) log(`${C.dim}  ${c.detail}${C.reset}`);
+      if (c.binary) {
+        log(`${C.dim}  (binary file differs from git)${C.reset}`);
+      } else {
+        log(`${C.dim}  (− source / + published)${C.reset}`);
+        printUnifiedDiff(c.remote, c.local, log);
+      }
+      pushFlag(flags, c.flag, c.suspect.rel, c.detail);
     }
     log('');
     return { status: isSuspicious(flags) ? 'SUSPICIOUS' : result.status, flags };
@@ -151,7 +165,7 @@ function printPublishAgeLine(name, version, meta, publishAge, log) {
 /** Both dependency-name sets side by side, injected names marked in red. */
 function printDepSets(manifest, log) {
   const gitSet = new Set(manifest.gitDeps || []);
-  const injected = new Set(manifest.flags.map((f) => f.file));
+  const injected = new Set(manifest.flags.filter((f) => f.flag === 'DEP_INJECTED').map((f) => f.file));
   const all = [...new Set([...manifest.artifactDeps, ...gitSet])].sort();
   const w = Math.max(10, ...all.map((n) => n.length)) + 2;
   log(`\n${C.bold}▼ dependency names (published artifact vs git source)${C.reset}`);

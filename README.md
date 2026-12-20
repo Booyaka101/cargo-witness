@@ -19,7 +19,11 @@ appearing in the public repository.
 | **`BUILD_RS_INJECTED`** | `build.rs` in the published crate, absent from git (the *onering* pattern). |
 | **`DEP_INJECTED`** | A dependency declared in the published crate's `Cargo.toml` but absent from the git manifest (the *arrayref* pattern: one added `proc-macro1` line, source untouched). Compared by crate name across every dependency table, with workspace inheritance and renames resolved. |
 | **`BUILD_RS_MODIFIED`** | `build.rs` present in both, but the published content differs from the git source (newline-normalised). |
+| **`BUILD_INPUT_DRIFT`** | A non-Rust build or include input (`.c`, `.h`, `.s`/`.S`, `.sh`, `.ps1`, `.py`, or `include_bytes!`/`include_str!` payload) reachable from `build.rs`, `Cargo.toml` build fields, or Rust source is absent or modified relative to git. |
+| **`MANIFEST_DRIFT`** | Security-relevant `Cargo.toml` drift between published artifact and git: `[package].build`, `[lib].proc-macro`, `[package].links`, or dependency source changes (`git`/`path`/`registry`). |
+| **`MANIFEST_FEATURE_DRIFT`** (medium) | `[features]` in the published `Cargo.toml` adds a feature or extends an existing feature's target list compared to git. |
 | **`BINARY_NOT_IN_GIT`** | A precompiled `.so/.dll/.exe/.dylib/.wasm` shipped in the artifact but not in source. |
+| `ASSET_DRIFT` (info) | An unreferenced non-Rust build/script file differs from git (not statically linked from `build.rs`). Benign docs/README deltas stay quiet. |
 | **`CHECKSUM_MISMATCH`** | The downloaded artifact's sha256 does not match the checksum crates.io recorded — CDN/artifact tampering. |
 | **`VERSION_REMOVED`** | crates.io no longer serves this version but the crate exists. Deletion is how crates.io responds to a malicious publish (the *arrayref* incident, Aug 20, 2026). |
 | **`CRATE_REMOVED`** | crates.io no longer serves the crate at all (version and crate both 404). |
@@ -472,8 +476,7 @@ already primed by that attack.
 4. **`src/git-tree.js`** — GitHub git-trees API (path → blob SHA), trying tag
    formats `v{ver}`, `{ver}`, `{name}-{ver}`, `{name}-v{ver}`; raw-blob fetch for
    content confirmation.
-5. **`src/differ.js`** — workspace-aware diff (blob-SHA content compare) →
-   `CLEAN` / `SUSPICIOUS` / `NO_GIT_TAG` plus flags.
+5. **`src/build-inputs.js`** / **`src/differ.js`** — static `build.rs` / `include_*!` / `Cargo.toml` build-input scanner + workspace-aware blob-SHA diff → `CLEAN` / `SUSPICIOUS` / `NO_GIT_TAG` plus flags.
 6. **`src/publish-age.js`** / **`src/cargo-config.js`** — RFC 3923 duration parsing,
    the age gate, and the `.cargo/config.toml` reader/writer.
 7. **`src/severity.js`** / **`src/allowlist.js`** — severity model + suppression.
@@ -513,13 +516,13 @@ already primed by that attack.
 ## Tests
 
 ```bash
-npm test        # 9 suites, 165 assertions
+npm test        # 10 suites, 194 assertions
 ```
 
 - `action-runtime.test.js` — `action.yml` declares a runtime GitHub still runs,
   and the scoped `validate:action` gate still fails on any other schema error.
-- `differ.test.js` — blob-SHA diff, workspace false-positive fix, real-attack
-  detection, truncated-tree handling, content-suspect detection.
+- `build-inputs.test.js` — Rust comment/string tokenizer, `cc::Build` / `Command::new` / `include_bytes!` / `include_str!` reachability, rustdoc attribute exclusion, custom `[package].build` and `build = false` handling.
+- `differ.test.js` — blob-SHA diff, non-Rust `BUILD_INPUT_DRIFT` and `ASSET_DRIFT`, benign doc/README silence, workspace false-positive fix, real-attack detection, truncated-tree handling, content-suspect detection.
 - `publish-age.test.js` — the RFC 3923 duration grammar against cargo's own
   accept/reject vectors, threshold evaluation (boundary, missing `created_at`,
   recomputation from the absolute timestamp), the `.cargo/config.toml` round
