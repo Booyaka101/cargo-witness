@@ -5,6 +5,43 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-20
+
+### Added
+
+- **Non-Rust build-input equivalence (`BUILD_INPUT_DRIFT`, HIGH; `ASSET_DRIFT`, INFO).**
+  Closes the `.rs`-only diff blind spot in `src/differ.js` by adding
+  `src/build-inputs.js`, a single-pass Rust comment/string scanner inspecting
+  `build.rs` (plus custom `[package].build` scripts and split `build/*.rs`
+  helper modules), `Cargo.toml` build fields, and `include_bytes!` /
+  `include_str!` / `include!` macros across Rust sources (supporting
+  `CARGO_MANIFEST_DIR` while skipping `OUT_DIR` and rustdoc
+  `#![doc = include_str!(...)]` attributes). `diff()` now compares blob SHAs
+  for all non-`AUTO_GENERATED` files against git:
+  - Drifted or injected non-Rust files reachable from `build.rs` (`cc::Build`,
+    `Command::new`, `cmake::Config`, `cargo:rerun-if-changed`, filesystem reads,
+    or build-extension literals like `.c`, `.h`, `.s`/`.S`, `.sh`, `.ps1`,
+    `.py`) or `include_*!` emit `BUILD_INPUT_DRIFT` (`high`), with CRLF-normalised
+    text confirmation and direct binary blob-SHA verification.
+  - Unreferenced non-Rust build/script files emit `ASSET_DRIFT` (`info`, does
+    not mark `SUSPICIOUS`).
+  - Benign doc/README/LICENSE deltas stay completely quiet.
+- **Semantic `Cargo.toml` diffing (`MANIFEST_DRIFT`, HIGH; `MANIFEST_FEATURE_DRIFT`, MEDIUM).**
+  Extends `src/manifest.js` beyond dependency-name injection (`DEP_INJECTED`)
+  to flag semantic drift between the published crate and git source in
+  `[package].build` (normalising `cargo package`'s auto-written
+  `build = "build.rs"` / `build = false`), `[lib].proc-macro`,
+  `[package].links`, `[features]` additions or mutations (ignoring benign
+  implicit optional-dep `dep:<name>` normalisation), and dependency source
+  changes (`git`, `path`, `registry`, `registry-index` with workspace
+  inheritance and benign `cargo package` stripping of `path`/`git` when
+  `version` is specified).
+- **Unified content-suspect confirmation** shared between `src/scanner.js` and
+  `src/inspect.js`, plus SARIF rules for all new flags and rebuilt
+  `dist/action.js`.
+- **Tests:** added `test/build-inputs.test.js` and expanded unit and offline
+  end-to-end integration coverage across 10 suites (194 assertions).
+
 ## [1.6.1] - 2026-10-19
 
 ### Changed
@@ -360,6 +397,9 @@ what this reads. RFC 3923 is where the vocabulary comes from.
 - Workspace-subdirectory resolution to locate a crate's source within a
   multi-crate repository.
 
+[1.7.0]: https://github.com/Booyaka101/cargo-witness/releases/tag/v1.7.0
+[1.6.1]: https://github.com/Booyaka101/cargo-witness/releases/tag/v1.6.1
+[1.6.0]: https://github.com/Booyaka101/cargo-witness/releases/tag/v1.6.0
 [1.5.0]: https://github.com/Booyaka101/cargo-witness/releases/tag/v1.5.0
 [1.4.0]: https://github.com/Booyaka101/cargo-witness/releases/tag/v1.4.0
 [1.3.0]: https://github.com/Booyaka101/cargo-witness/releases/tag/v1.3.0
