@@ -1,0 +1,87 @@
+{
+  "title": "cargo-witness",
+  "repo_slug": "cargo-witness",
+  "category": "RUST / SUPPLY CHAIN",
+  "meta_right": "v1.7.1 · NODE 22/24/26 · MIT",
+  "tagline": "Diff crates.io artifacts against their exact git commit to catch supply-chain attacks. CLI, daemon, and Action.",
+  "schematic": "lint",
+  "status": "ok",
+  "metrics": [
+    ["DETECTION FLAGS", "17 (9 high, 4 med)"],
+    ["GIT HOSTS", "GitHub/GitLab/Gitea"],
+    ["ANCHORS", "OIDC / VCS / tag"],
+    ["OUTPUTS", "CLI / SARIF / Action"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "RELEASE v1.7.1"},
+    {"label": "NPM PACKAGE"}
+  ],
+  "pipeline": [
+    {
+      "title": "Lockfile",
+      "lines": ["Parse Cargo.lock", "registry+ crates only"]
+    },
+    {
+      "title": "Fetch & Hash",
+      "lines": ["crates.io API + CDN", "sha256 + git blob SHA"]
+    },
+    {
+      "title": "Git Anchor",
+      "lines": ["OIDC -> .cargo_vcs", "-> tag across 3 hosts"]
+    },
+    {
+      "title": "Diff & Inputs",
+      "lines": ["build.rs + manifest", "non-Rust build inputs"],
+      "accent": true
+    },
+    {
+      "title": "Gate & Report",
+      "lines": ["SQLite / memory store", "CLI, SARIF 2.1.0, CI"]
+    }
+  ],
+  "telemetry_chart": {
+    "subtitle": "SEVERITY MODEL / v1.7.1",
+    "rows": [
+      {
+        "label": "High-severity flags",
+        "pct": 0.53,
+        "value": "9 / 17 (tamper/drop)",
+        "tone": "accent"
+      },
+      {
+        "label": "Medium-severity flags",
+        "pct": 0.24,
+        "value": "4 / 17 (drift/age)",
+        "tone": "neutral"
+      },
+      {
+        "label": "Info-level signals",
+        "pct": 0.24,
+        "value": "4 / 17 (OIDC/yanked)",
+        "tone": "forest"
+      },
+      {
+        "label": "Git host providers",
+        "pct": 0.75,
+        "value": "GH / GL / Gitea-Forgejo",
+        "tone": "forest"
+      }
+    ]
+  },
+  "demo": {
+    "title": "cargo-witness · bash",
+    "lines": [
+      {"kind": "cmd", "text": "npx cargo-witness --scan --min-publish-age \"24 hours\""},
+      {"kind": "out", "text": "4 registry package(s) in lockfile, 4 not yet checked."},
+      {"kind": "ok", "text": "  [clean] arrayref@0.3.9 @f8d0299"},
+      {"kind": "ok", "text": "  [clean] serde@1.0.197 (git root: serde) @5fa711d"},
+      {"kind": "accent", "text": "  [SUSPICIOUS !!] geiserx_ts_disco_protocol@0.47.10 @4873ee5 (TRUSTED_PUBLISH, 2m old)"},
+      {"kind": "dim", "text": "Done. 4 package(s) checked, 2 SUSPICIOUS. Run 'cargo-witness --report' for details."}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "npm": "cargo-witness"
+  }
+}
