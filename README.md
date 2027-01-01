@@ -9,7 +9,7 @@
 <p align="center">
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg"><img alt="Quick Start" src=".github/assets/btn-1-light.svg" height="34"></picture></a>
   &nbsp;
-  <a href="https://github.com/Booyaka101/cargo-witness/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Release v1.7.1" src=".github/assets/btn-2-light.svg" height="34"></picture></a>
+  <a href="https://github.com/Booyaka101/cargo-witness/releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg"><img alt="Release v1.8.0" src=".github/assets/btn-2-light.svg" height="34"></picture></a>
   &nbsp;
   <a href="https://www.npmjs.com/package/cargo-witness"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg"><img alt="npm package" src=".github/assets/btn-3-light.svg" height="34"></picture></a>
 </p>
@@ -61,6 +61,8 @@ Developers audit source on GitHub, but `cargo build` runs the artifact from crat
 | **`BUILD_INPUT_DRIFT`** | high | A non-Rust build or include input (`.c`, `.h`, `.s`/`.S`, `.sh`, `.ps1`, `.py`, or `include_bytes!`/`include_str!` payload) reachable from `build.rs`, `Cargo.toml` build fields, or Rust source is absent or modified relative to git. |
 | **`MANIFEST_DRIFT`** | high | Security-relevant `Cargo.toml` drift between published artifact and git: `[package].build`, `[lib].proc-macro`, `[package].links`, or dependency source changes (`git`/`path`/`registry`). |
 | **`BINARY_NOT_IN_GIT`** | high | A precompiled `.so/.dll/.exe/.dylib/.wasm` shipped in the artifact but not in source. |
+| **`TRUSTPUB_DOWNGRADE`** | high | A prior non-yanked version used crates.io OIDC Trusted Publishing (GitHub or GitLab), but this version dropped back to a manual API token. |
+| **`TRUSTPUB_REPO_CHANGED`** | high | The crates.io OIDC Trusted Publishing provider or repository changed relative to a prior non-yanked version. |
 | **`CHECKSUM_MISMATCH`** | high | The downloaded artifact's sha256 does not match the checksum crates.io recorded (CDN/artifact tampering). |
 | **`VERSION_REMOVED`** | high | crates.io no longer serves this version but the crate exists. Deletion is how crates.io responds to a malicious publish (the *arrayref* incident, Aug 20, 2026). |
 | **`CRATE_REMOVED`** | high | crates.io no longer serves the crate at all (version and crate both 404). |
@@ -135,9 +137,9 @@ node bin/cargo-witness.js --daemon --lock path/to/Cargo.lock
 # Print all recorded SUSPICIOUS packages as a red table:
 node bin/cargo-witness.js --report
 
-# CI mode: scan only packages newly ADDED in the last commit, print JSON,
-# exit 1 if any are SUSPICIOUS:
-node bin/cargo-witness.js --ci --lock Cargo.lock
+# CI mode: scan only packages newly ADDED since --base (default HEAD~1),
+# print JSON, exit 1 if any are SUSPICIOUS:
+node bin/cargo-witness.js --ci --base origin/main --lock Cargo.lock
 
 # Add a cooldown: flag any pin younger than 7 days (exit 1 if any is):
 node bin/cargo-witness.js --scan --min-publish-age "7 days"
@@ -320,7 +322,7 @@ The gate deliberately does **not** read `.cargo/config.toml` during a scan, so a
 #   ${{ steps.witness.outputs.suspicious }}   # JSON array
 ```
 
-Inputs: `cargo-lock`, `github-token`, `fail-on`, `sarif`, `config`, `min-publish-age`, `min-publish-age-exclude`. It writes a **job summary** table and sets `suspicious-count` / `suspicious` outputs. The bundle (`dist/action.js`, built via `npm run build:action` with `@vercel/ncc`) is **native-free** and uses an in-memory store on ephemeral runners, while the CLI/daemon keep a persistent SQLite store.
+Inputs: `cargo-lock`, `base-ref`, `github-token`, `fail-on`, `sarif`, `config`, `min-publish-age`, `min-publish-age-exclude`. `base-ref` defaults to `github.event.pull_request.base.sha` (via `GITHUB_EVENT_PATH`), then `origin/${GITHUB_BASE_REF}`, then `HEAD~1`. It writes a **job summary** table, sets `suspicious-count` / `suspicious` outputs, and pins SARIF 2.1.0 alerts to exact `Cargo.lock` `[[package]]` line ranges with `partialFingerprints`. The bundle (`dist/action.js`, built via `npm run build:action` with `@vercel/ncc`) is **native-free** and uses an in-memory store on ephemeral runners, while the CLI/daemon keep a persistent SQLite store.
 
 See [`docs/example-workflow.yml`](docs/example-workflow.yml) for a ready-to-copy workflow.
 
@@ -368,6 +370,7 @@ If you are on one of those, `cargo-witness@v1.5.0` still declares `node20`, only
 | Option | Effect |
 |--------|--------|
 | `--lock <path>` | Path to `Cargo.lock` (default `Cargo.lock`). |
+| `--base <ref>` | (`--ci`) Git ref to diff `Cargo.lock` against (default `HEAD~1`). |
 | `--concurrency <n>` | Parallel crate checks (default 5). |
 | `--db <path>` | SQLite DB path (default `~/.cargo-witness/witness.db`). |
 | `--config <path>` | Allowlist file (default `./.cargo-witness.json`). |
@@ -443,22 +446,22 @@ Network calls retry with exponential backoff on 429/5xx and honour `Retry-After`
 </details>
 
 <details>
-<summary><strong>Tests (10 suites, 194 assertions)</strong></summary>
+<summary><strong>Tests (10 suites, 207 assertions)</strong></summary>
 
 ```bash
-npm test        # 10 suites, 194 assertions
+npm test        # 10 suites, 207 assertions
 ```
 
-- `action-runtime.test.js`: `action.yml` declares a runtime GitHub still runs, and the scoped `validate:action` gate still fails on any other schema error.
+- `action-runtime.test.js`: `action.yml` declares a runtime GitHub still runs, the scoped `validate:action` gate still fails on any other schema error, and Dockerfile `FROM node:<major>` stages satisfy `package.json` `engines.node`.
 - `build-inputs.test.js`: Rust comment/string tokenizer, `cc::Build` / `Command::new` / `include_bytes!` / `include_str!` reachability, rustdoc attribute exclusion, custom `[package].build`, and `build = false` handling.
 - `differ.test.js`: blob-SHA diff, non-Rust `BUILD_INPUT_DRIFT` and `ASSET_DRIFT`, benign doc/README silence, workspace false-positive fix, real-attack detection, truncated-tree handling, content-suspect detection.
 - `publish-age.test.js`: RFC 3923 duration grammar against cargo's own accept/reject vectors, threshold evaluation, `.cargo/config.toml` round trip, offline end-to-end run covering fresh pins, boundary pins, missing publish time, git/path deps, unresolvable git side, combined high-flag case, exemptions, `--json`, SARIF levels, and every CLI exit code.
 - `manifest.test.js`: dependency-name extraction (all tables, renames, workspace inheritance), injected-dependency case, and conservative suppressions.
 - `cargo-lock.test.js`: lockfile parser (registry vs git/local, CRLF, alt registries).
-- `ci-diff.test.js`: CI added-package diff parsing.
-- `units.test.js`: severity model, allowlist suppression, SARIF shape, diff algorithm.
+- `ci-diff.test.js`: multi-commit `--base` lockfile set diffing, parallel versions, newly introduced lockfiles, subdirectory lockfiles, and Action `resolveBaseRef` precedence.
+- `units.test.js`: severity model, allowlist suppression, SARIF shape with exact `Cargo.lock` lines and `partialFingerprints`, `config.userAgent` sync, OIDC normalization/history evaluation, and diff algorithm.
 - `hosts.test.js`: GitHub / GitLab (paginated) / Gitea-Codeberg providers, rate-limit handling.
-- `integration.test.js`: fully offline end-to-end with a local mock server serving crates.io / static CDN / GitHub (real blob SHAs) and `.crate` tarballs built on the fly, asserting every detection, exact-commit + `path_in_vcs` resolution, workspace resolution, and allowlist suppression.
+- `integration.test.js`: fully offline end-to-end with a local mock server serving crates.io / static CDN / GitHub / GitLab (real blob SHAs) and `.crate` tarballs built on the fly, asserting every detection (including GitLab OIDC, `TRUSTPUB_DOWNGRADE`, `TRUSTPUB_REPO_CHANGED`, cached/non-fatal history lookup, and multi-commit `--ci --base` SARIF output), exact-commit + `path_in_vcs` resolution, workspace resolution, and allowlist suppression.
 
 </details>
 
