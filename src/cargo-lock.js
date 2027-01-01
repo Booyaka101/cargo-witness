@@ -77,7 +77,7 @@ function parseCargoLockText(text, opts = {}) {
       continue;
     }
     if (!cur) continue;
-    if (line !== '') cur.endLine = lineno;
+    if (line !== '' && !line.startsWith('#')) cur.endLine = lineno;
 
     if (line.startsWith('name = ')) {
       cur.name = parseTomlString(line.slice('name = '.length));
