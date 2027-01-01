@@ -9,6 +9,10 @@ inputs:
     description: Path to the Cargo.lock file to check
     required: false
     default: Cargo.lock
+  base-ref:
+    description: Git ref to diff Cargo.lock against (defaults to PR base SHA, origin/<GITHUB_BASE_REF>, or HEAD~1)
+    required: false
+    default: ''
   github-token:
     description: Token used to query the GitHub git-trees API (raises rate limit)
     required: false

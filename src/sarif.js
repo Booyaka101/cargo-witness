@@ -1,4 +1,7 @@
 'use strict';
+const crypto = require('crypto');
+const fs = require('fs');
+const { parseCargoLockText } = require('./cargo-lock');
 const { severityOf } = require('./severity');
 
 /**
@@ -12,11 +15,14 @@ const { severityOf } = require('./severity');
 function toSarif(suspicious, lockPath = 'Cargo.lock') {
   const ruleIds = new Set();
   const results = [];
+  const locations = loadLockLocations(lockPath);
 
   for (const pkg of suspicious || []) {
     // A young pin is a warning on its own. A young pin on a crate that ALSO
     // trips a high flag is the emergency, so that result is raised to error.
     const withHigh = (pkg.flags || []).some((f) => severityOf(f) === 'high');
+    const loc = locations.get(`${pkg.name}@${pkg.version}`);
+    const region = loc ? { startLine: loc.startLine, endLine: loc.endLine } : { startLine: 1 };
     for (const f of pkg.flags || []) {
       const flag = typeof f === 'string' ? f : f.flag;
       const file = typeof f === 'string' ? null : f.file;
@@ -28,19 +34,23 @@ function toSarif(suspicious, lockPath = 'Cargo.lock') {
           text:
             `${pkg.name}@${pkg.version}: ${flag}` +
             (file ? ` (${file})` : '') +
-            ' — ' +
+            ' - ' +
             ((typeof f === 'object' && f.detail) || RULE_TEXT[flag] || 'published crate diverges from git source.'),
         },
         locations: [
           {
             physicalLocation: {
               artifactLocation: { uri: posix(lockPath) },
+              region,
             },
             logicalLocations: [
               { fullyQualifiedName: `${pkg.name}@${pkg.version}`, kind: 'package' },
             ],
           },
         ],
+        partialFingerprints: {
+          primaryLocationLineHash: fingerprint(flag, pkg.name, pkg.version, file),
+        },
         properties: { package: pkg.name, version: pkg.version, file: file || undefined },
       });
     }
@@ -86,6 +96,8 @@ const RULE_TEXT = {
   BINARY_NOT_IN_GIT: 'A precompiled binary is shipped in the artifact but not in git.',
   ASSET_DRIFT: 'An unreferenced non-Rust build/script file differs between the published crate and git.',
   CHECKSUM_MISMATCH: 'Artifact sha256 does not match the crates.io-recorded checksum.',
+  TRUSTPUB_DOWNGRADE: 'A prior non-yanked version used crates.io OIDC Trusted Publishing, but this version was published without Trusted Publishing metadata.',
+  TRUSTPUB_REPO_CHANGED: 'The crates.io OIDC Trusted Publishing provider or repository changed relative to a prior non-yanked version.',
   VERSION_REMOVED: 'This version was deleted from crates.io while the crate still exists; deletion is how crates.io responds to a malicious publish.',
   CRATE_REMOVED: 'The crate is no longer served by crates.io at all; registry removal is how crates.io responds to a malicious publish.',
   VCS_MISMATCH: 'Self-reported publish commit differs from the attested (OIDC) commit.',
@@ -99,8 +111,30 @@ function sarifLevel(sev) {
   return 'note';
 }
 
+function loadLockLocations(lockPath) {
+  const map = new Map();
+  let text;
+  try {
+    text = fs.readFileSync(lockPath, 'utf8');
+  } catch {
+    return map;
+  }
+  for (const pkg of parseCargoLockText(text, { withLocations: true, includeAll: true })) {
+    const key = `${pkg.name}@${pkg.version}`;
+    if (!map.has(key)) map.set(key, { startLine: pkg.startLine, endLine: pkg.endLine });
+  }
+  return map;
+}
+
+function fingerprint(ruleId, name, version, file) {
+  return crypto
+    .createHash('sha256')
+    .update(`${ruleId}:${name}@${version}:${file || ''}`)
+    .digest('hex');
+}
+
 function posix(p) {
   return String(p).split('\\').join('/');
 }
 
-module.exports = { toSarif };
+module.exports = { toSarif, loadLockLocations, fingerprint };

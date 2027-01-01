@@ -16,6 +16,8 @@ const SEVERITY = {
   BUILD_INPUT_DRIFT: 'high', // non-Rust build/include input absent or modified relative to git
   MANIFEST_DRIFT: 'high',    // semantic Cargo.toml drift (build/proc-macro/links/dep source)
   BINARY_NOT_IN_GIT: 'high',
+  TRUSTPUB_DOWNGRADE: 'high',    // dropped from OIDC Trusted Publishing to manual API token
+  TRUSTPUB_REPO_CHANGED: 'high', // OIDC Trusted Publishing provider or repository changed
   VERSION_REMOVED: 'high',   // crates.io deleted this version (the arrayref response)
   CRATE_REMOVED: 'high',     // crates.io no longer serves the crate at all
   SOURCE_MODIFIED: 'medium',

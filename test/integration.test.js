@@ -46,14 +46,17 @@ async function main() {
   const R = {}; // name@version -> fixture
   const clean = 'fn main() { println!("cargo:rerun-if-changed=build.rs"); }\n';
 
-  async function add(name, version, { files, repo, tag, commit, gitFiles, yanked, checksumOverride, trustpub }) {
+  async function add(name, version, { files, repo, tag, commit, gitFiles, yanked, checksumOverride, trustpub, createdAt }) {
     const { buf, sha } = await buildCrate(name, version, files);
     R[`${name}@${version}`] = {
       buf, sha: checksumOverride || sha, repo, tag, commit,
       gitFiles: gitFiles || {}, // gitRepoPath -> content
-      yanked: !!yanked, trustpub: trustpub || null,
+      yanked: !!yanked, trustpub: trustpub || null, createdAt: createdAt || null,
     };
   }
+  const HIST = {}; // crateName -> versions[] for GET /api/v1/crates/<name>
+  const HIST_HITS = {};
+  const HIST_FAIL = new Set();
   const vcs = (sha1, pathInVcs = '') => JSON.stringify({ git: { sha1 }, path_in_vcs: pathInVcs });
 
   // 1. CLEAN
@@ -149,7 +152,7 @@ async function main() {
   });
 
   const findRepoRef = (owner, repo, ref) =>
-    Object.values(R).find((e) => e.repo === `https://github.com/${owner}/${repo}` && (e.tag === ref || e.commit === ref));
+    Object.values(R).find((e) => (e.repo === `https://github.com/${owner}/${repo}` || e.repo === `https://gitlab.com/${owner}/${repo}`) && (e.tag === ref || e.commit === ref));
 
   // Crates whose versions are all gone from the mock registry but whose
   // crate-level endpoint still answers 200 (the arrayref@0.3.10 shape).
@@ -169,15 +172,36 @@ async function main() {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ version: {
         dl_path: `/api/v1/crates/${m[1]}/${m[2]}/download`,
-        repository: e.repo, checksum: e.sha, yanked: e.yanked, trustpub_data: e.trustpub,
+        repository: e.repo, checksum: e.sha, yanked: e.yanked,
+        trustpub_data: e.trustpub, created_at: e.createdAt,
       } }));
     }
     if ((m = url.match(/^\/api\/v1\/crates\/([^/?]+)$/))) {
       hits.api++;
+      HIST_HITS[m[1]] = (HIST_HITS[m[1]] || 0) + 1;
+      if (HIST_FAIL.has(m[1])) { res.writeHead(404); return res.end('{}'); }
       const exists = DELETED_BUT_CRATE_EXISTS.has(m[1]) || Object.keys(R).some((k) => k.startsWith(`${m[1]}@`));
       if (!exists) { res.writeHead(404); return res.end('{}'); }
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ crate: { name: m[1] } }));
+      return res.end(JSON.stringify({ crate: { name: m[1] }, ...(HIST[m[1]] ? { versions: HIST[m[1]] } : {}) }));
+    }
+    // GitLab mock tree & raw endpoints for GitLab OIDC tests.
+    if ((m = url.match(/^\/glapi\/projects\/(.+)\/repository\/tree\?ref=([^&]+)/))) {
+      hits.git++;
+      const [owner, repo] = m[1].split('/');
+      const e = findRepoRef(owner, repo, m[2]);
+      if (!e) { res.writeHead(404); return res.end('{}'); }
+      const entries = Object.entries(e.gitFiles).map(([p, content]) => ({
+        path: p, type: 'blob', id: gitBlobSha(Buffer.from(content)),
+      }));
+      res.writeHead(200, { 'content-type': 'application/json', 'x-next-page': '' });
+      return res.end(JSON.stringify(entries));
+    }
+    if ((m = url.match(/^\/glraw\/([^/]+)\/([^/]+)\/-\/raw\/([^/]+)\/(.+)$/))) {
+      const e = findRepoRef(m[1], m[2], m[3]);
+      const content = e && e.gitFiles[m[4]];
+      if (content == null) { res.writeHead(404); return res.end(); }
+      res.writeHead(200); return res.end(content);
     }
     if ((m = url.match(/^\/crates\/([^/]+)\/([^/]+)-([^/]+)\.crate$/))) {
       hits.cdn++;
@@ -211,6 +235,8 @@ async function main() {
   process.env.CARGO_WITNESS_CRATES_STATIC = base;
   process.env.CARGO_WITNESS_GITHUB_API = base;
   process.env.CARGO_WITNESS_GITHUB_RAW = base;
+  process.env.CARGO_WITNESS_GITLAB_API = `${base}/glapi`;
+  process.env.CARGO_WITNESS_GITLAB_RAW = `${base}/glraw`;
   process.env.CARGO_WITNESS_NO_NOTIFY = '1';
 
   const { runScan } = require('../src/scanner');
@@ -783,6 +809,158 @@ async function main() {
     assert.ok(!cli4.stderr.includes('fatal'), cli4.stderr);
     okName('CLI --diff on a removed version explains it, no fatal error');
   } catch (e) { failName('CLI --diff removed', e); }
+
+  // --- Trusted Publishing downgrade, repo change, GitLab OIDC, caching -----
+  const SHA_GL = '9999aaaabbbbcccc';
+  await add('gloidc', '1.0.0', {
+    files: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn g(){}' },
+    repo: 'https://gitlab.com/acme/gloidc', commit: SHA_GL,
+    gitFiles: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn g(){}' },
+    trustpub: { provider: 'gitlab', project_path: 'acme/gloidc', job_id: '77', sha: SHA_GL },
+    createdAt: '2026-02-01T00:00:00Z',
+  });
+  HIST['gloidc'] = [
+    { num: '1.0.0', yanked: false, created_at: '2026-02-01T00:00:00Z', trustpub_data: { provider: 'gitlab', project_path: 'acme/gloidc', job_id: '77', sha: SHA_GL } },
+  ];
+
+  await add('tpdown', '1.2.0', {
+    files: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn d(){}' },
+    repo: 'https://github.com/acme/tpdown', tag: 'v1.2.0',
+    gitFiles: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn d(){}' },
+    trustpub: null,
+    createdAt: '2026-02-01T00:00:00Z',
+  });
+  HIST['tpdown'] = [
+    { num: '1.2.0', yanked: false, created_at: '2026-02-01T00:00:00Z', trustpub_data: null },
+    { num: '1.1.0', yanked: false, created_at: '2026-01-01T00:00:00Z', trustpub_data: { provider: 'github', repository: 'acme/tpdown', run_id: '5' } },
+  ];
+
+  await add('tprepo', '2.0.0', {
+    files: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn r(){}' },
+    repo: 'https://gitlab.com/acme/newrepo', commit: SHA_GL,
+    gitFiles: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn r(){}' },
+    trustpub: { category: 'gitlab', project_path: 'acme/newrepo', job_id: '88', sha: SHA_GL },
+    createdAt: '2026-02-01T00:00:00Z',
+  });
+  HIST['tprepo'] = [
+    { num: '2.0.0', yanked: false, created_at: '2026-02-01T00:00:00Z', trustpub_data: { category: 'gitlab', project_path: 'acme/newrepo', job_id: '88', sha: SHA_GL } },
+    { num: '1.0.0', yanked: false, created_at: '2026-01-01T00:00:00Z', trustpub_data: { provider: 'github', repository: 'acme/oldrepo', run_id: '1' } },
+  ];
+
+  await add('histcache', '1.0.0', {
+    files: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn h(){}' },
+    repo: 'https://github.com/acme/histcache', tag: 'v1.0.0',
+    gitFiles: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn h(){}' },
+    createdAt: '2026-01-01T00:00:00Z',
+  });
+  await add('histcache', '2.0.0', {
+    files: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn h2(){}' },
+    repo: 'https://github.com/acme/histcache', tag: 'v2.0.0',
+    gitFiles: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn h2(){}' },
+    createdAt: '2026-02-01T00:00:00Z',
+  });
+  HIST['histcache'] = [
+    { num: '1.0.0', yanked: false, created_at: '2026-01-01T00:00:00Z', trustpub_data: null },
+    { num: '2.0.0', yanked: false, created_at: '2026-02-01T00:00:00Z', trustpub_data: null },
+  ];
+
+  await add('histfail', '1.0.0', {
+    files: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn f(){}' },
+    repo: 'https://github.com/acme/histfail', tag: 'v1.0.0',
+    gitFiles: { 'Cargo.toml': 'a', 'src/lib.rs': 'pub fn f(){}' },
+  });
+  HIST_FAIL.add('histfail');
+
+  const rTp = await runScan({
+    packages: [
+      { name: 'gloidc', version: '1.0.0' },
+      { name: 'tpdown', version: '1.2.0' },
+      { name: 'tprepo', version: '2.0.0' },
+      { name: 'histcache', version: '1.0.0' },
+      { name: 'histcache', version: '2.0.0' },
+      { name: 'histfail', version: '1.0.0' },
+    ],
+    db: createMemoryStore(), log: () => {},
+  });
+  const byTp = {}; for (const r of rTp.results) byTp[`${r.name}@${r.version}`] = r;
+  try {
+    const gl = byTp['gloidc@1.0.0'];
+    assert.strictEqual(gl.status, 'CLEAN', JSON.stringify(gl));
+    assert.strictEqual(gl.host, 'gitlab');
+    assert.strictEqual(gl.refKind, 'attested');
+    assert.ok(flagNames(gl).includes('TRUSTED_PUBLISH'));
+    okName('GitLab OIDC project_path attested -> CLEAN + TRUSTED_PUBLISH via gitlab');
+  } catch (e) { failName('GitLab OIDC', e); }
+  try {
+    const dn = byTp['tpdown@1.2.0'];
+    assert.strictEqual(dn.status, 'SUSPICIOUS', JSON.stringify(dn));
+    assert.ok(dn.flags.some((f) => f.flag === 'TRUSTPUB_DOWNGRADE' && f.severity === 'high'));
+    okName('OIDC drop to manual token -> SUSPICIOUS {TRUSTPUB_DOWNGRADE} (high)');
+  } catch (e) { failName('TRUSTPUB_DOWNGRADE', e); }
+  try {
+    const rp = byTp['tprepo@2.0.0'];
+    assert.strictEqual(rp.status, 'SUSPICIOUS', JSON.stringify(rp));
+    assert.ok(rp.flags.some((f) => f.flag === 'TRUSTPUB_REPO_CHANGED' && f.severity === 'high'));
+    okName('OIDC provider/repo switch -> SUSPICIOUS {TRUSTPUB_REPO_CHANGED} (high)');
+  } catch (e) { failName('TRUSTPUB_REPO_CHANGED', e); }
+  try {
+    assert.strictEqual(HIST_HITS['histcache'], 1, `expected 1 cached history fetch, got ${HIST_HITS['histcache']}`);
+    assert.strictEqual(byTp['histfail@1.0.0'].status, 'CLEAN', JSON.stringify(byTp['histfail@1.0.0']));
+    okName('crate-level history lookup is cached per crate and non-fatal on failure');
+  } catch (e) { failName('history cache/non-fatal', e); }
+
+  const cliTpDiff = await runCli(['--diff', 'tpdown', '1.2.0']);
+  try {
+    assert.strictEqual(cliTpDiff.code, 0);
+    assert.ok(cliTpDiff.stdout.includes('TRUSTPUB_DOWNGRADE'), cliTpDiff.stdout);
+    okName('CLI --diff surfaces TRUSTPUB_DOWNGRADE');
+  } catch (e) { failName('CLI --diff TRUSTPUB_DOWNGRADE', e); }
+
+  // End-to-end worked example: 3-commit PR where tpdown@1.2.0 is added in commit 1,
+  // verified with --ci --base <baseSha> --lock Cargo.lock --sarif out.sarif.
+  const prRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-prrepo-'));
+  const gitPr = (...a) => require('child_process').execFileSync('git', a, { cwd: prRepo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  gitPr('init', '-q');
+  gitPr('config', 'user.email', 't@t'); gitPr('config', 'user.name', 't');
+  const baseLock = `[[package]]\nname = "clean"\nversion = "1.0.0"\nsource = "${cratesIoSrc}"\n`;
+  fs.writeFileSync(path.join(prRepo, 'Cargo.lock'), baseLock);
+  gitPr('add', '-A'); gitPr('commit', '-qm', 'base');
+  const prBase = gitPr('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(prRepo, 'Cargo.lock'),
+    `${baseLock}\n[[package]]\nname = "tpdown"\nversion = "1.2.0"\nsource = "${cratesIoSrc}"\n`);
+  gitPr('add', '-A'); gitPr('commit', '-qm', 'pr commit 1: add tpdown');
+  fs.writeFileSync(path.join(prRepo, 'src.txt'), 'commit 2\n');
+  gitPr('add', '-A'); gitPr('commit', '-qm', 'pr commit 2');
+  fs.writeFileSync(path.join(prRepo, 'src.txt'), 'commit 3\n');
+  gitPr('add', '-A'); gitPr('commit', '-qm', 'pr commit 3');
+
+  const prSarif = path.join(prRepo, 'out.sarif');
+  const cliPr = await new Promise((resolve) => {
+    const child = spawn(process.execPath, [binPath, '--ci', '--base', prBase, '--lock', 'Cargo.lock', '--db', tmpDb(), '--sarif', prSarif], {
+      cwd: prRepo, env: process.env,
+    });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('close', (code) => resolve({ code, stdout, stderr }));
+  });
+  try {
+    assert.strictEqual(cliPr.code, 1, `exit ${cliPr.code}\n${cliPr.stdout}\n${cliPr.stderr}`);
+    const report = JSON.parse(cliPr.stdout);
+    assert.strictEqual(report.suspiciousCount, 1, cliPr.stdout);
+    const s = report.suspicious[0];
+    assert.strictEqual(s.name, 'tpdown');
+    assert.strictEqual(s.version, '1.2.0');
+    assert.ok(s.flags.some((f) => f.flag === 'TRUSTPUB_DOWNGRADE' && f.severity === 'high'), cliPr.stdout);
+    assert.ok(report.scanned.some((r) => r.name === 'tpdown' && r.status === 'SUSPICIOUS'), cliPr.stdout);
+    const sarif = JSON.parse(fs.readFileSync(prSarif, 'utf8'));
+    const res = sarif.runs[0].results.find((r) => r.ruleId === 'TRUSTPUB_DOWNGRADE');
+    assert.ok(res && res.level === 'error', JSON.stringify(sarif));
+    assert.deepStrictEqual(res.locations[0].physicalLocation.region, { startLine: 6, endLine: 9 });
+    assert.match(res.partialFingerprints.primaryLocationLineHash, /^[0-9a-f]{64}$/);
+    okName('CLI --ci --base multi-commit PR flags TRUSTPUB_DOWNGRADE and pins SARIF region + fingerprint');
+  } catch (e) { failName('CLI --ci --base worked example', e); }
+  fs.rmSync(prRepo, { recursive: true, force: true });
 
   // CI mode: an added alternate-registry package must not be probed against
   // crates.io, so it can never be reported CRATE_REMOVED.

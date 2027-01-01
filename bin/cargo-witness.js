@@ -26,7 +26,7 @@ function parseArgs(argv) {
     mode: null, lock: 'Cargo.lock', concurrency: 5, json: false, quiet: false,
     db: undefined, now: false, failOn: 'medium', sarif: undefined, config: undefined,
     recheck: true, minPublishAge: undefined, minPublishAgeExclude: [],
-    cargoConfig: CARGO_CONFIG_DEFAULT,
+    cargoConfig: CARGO_CONFIG_DEFAULT, base: undefined,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -38,6 +38,7 @@ function parseArgs(argv) {
       case '--diff': args.mode = 'diff'; args.diffName = argv[++i]; args.diffVersion = argv[++i]; break;
       case '--ci': args.mode = 'ci'; break;
       case '--lock': args.lock = argv[++i]; break;
+      case '--base': args.base = argv[++i]; break;
       case '--concurrency': args.concurrency = Math.max(1, parseInt(argv[++i], 10) || 5); break;
       case '--db': args.db = argv[++i]; break;
       case '--config': args.config = argv[++i]; break;
@@ -77,6 +78,8 @@ Usage:
 
 Options:
   --lock <path>          Path to Cargo.lock (default: Cargo.lock)
+  --base <ref>           (--ci) git ref to diff Cargo.lock against
+                         (default: HEAD~1)
   --concurrency <n>      Parallel crate checks (default: 5)
   --db <path>            SQLite DB path (default: ~/.cargo-witness/witness.db)
   --config <path>        Allowlist file (default: ./.cargo-witness.json)
@@ -260,7 +263,7 @@ async function main() {
     const { exitCode } = await runCi(args.lock, {
       concurrency: args.concurrency, store: openDb(args.db), sarif: args.sarif,
       configPath: args.config, failOn: args.failOn, recheck: args.recheck,
-      publishAge: resolvePublishAge(args),
+      publishAge: resolvePublishAge(args), baseRef: args.base,
     });
     process.exit(exitCode);
   }

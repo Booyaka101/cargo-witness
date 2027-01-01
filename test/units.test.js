@@ -1,11 +1,15 @@
 'use strict';
 const assert = require('assert');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { config } = require('../src/config');
+const pkg = require('../package.json');
+const { normalizeTrustpub, attestedAnchor, evaluateTrustpubHistory } = require('../src/fetcher');
 const { severityOf, maxSeverity, isSuspicious, atLeast } = require('../src/severity');
 const { applyAllowlist, loadAllowlist } = require('../src/allowlist');
-const { toSarif } = require('../src/sarif');
+const { toSarif, fingerprint } = require('../src/sarif');
 const { diffOps } = require('../src/inspect');
 
 let passed = 0;
@@ -17,6 +21,8 @@ function test(name, fn) {
 // --- severity ---------------------------------------------------------------
 test('severity mapping + maxSeverity', () => {
   assert.strictEqual(severityOf('BUILD_RS_INJECTED'), 'high');
+  assert.strictEqual(severityOf('TRUSTPUB_DOWNGRADE'), 'high');
+  assert.strictEqual(severityOf('TRUSTPUB_REPO_CHANGED'), 'high');
   assert.strictEqual(severityOf('BUILD_INPUT_DRIFT'), 'high');
   assert.strictEqual(severityOf('MANIFEST_DRIFT'), 'high');
   assert.strictEqual(severityOf('MANIFEST_FEATURE_DRIFT'), 'medium');
@@ -85,7 +91,147 @@ test('toSarif produces valid-shaped 2.1.0 log', () => {
   assert.strictEqual(run.results.length, 1);
   assert.strictEqual(run.results[0].ruleId, 'BUILD_RS_INJECTED');
   assert.strictEqual(run.results[0].level, 'error');
+  assert.deepStrictEqual(run.results[0].locations[0].physicalLocation.region, { startLine: 1 });
+  const expectedFp = crypto.createHash('sha256').update('BUILD_RS_INJECTED:evil@6.6.6:build.rs').digest('hex');
+  assert.strictEqual(run.results[0].partialFingerprints.primaryLocationLineHash, expectedFp);
   assert.ok(run.tool.driver.rules.some((r) => r.id === 'BUILD_RS_INJECTED'));
+});
+
+test('toSarif maps exact Cargo.lock lines across parallel versions', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-sarif-loc-'));
+  const lockPath = path.join(dir, 'Cargo.lock');
+  fs.writeFileSync(lockPath, [
+    'version = 3',
+    '',
+    '[[package]]',
+    'name = "foo"',
+    'version = "1.0.0"',
+    'source = "registry+https://github.com/rust-lang/crates.io-index"',
+    'checksum = "aaa"',
+    '',
+    '[[package]]',
+    'name = "foo"',
+    'version = "2.0.0"',
+    'source = "registry+https://github.com/rust-lang/crates.io-index"',
+    'checksum = "bbb"',
+    '',
+  ].join('\n'));
+  try {
+    const sarif = toSarif([
+      { name: 'foo', version: '2.0.0', flags: [{ flag: 'TRUSTPUB_DOWNGRADE', file: null }] },
+      { name: 'missing', version: '0.1.0', flags: [{ flag: 'TRUSTPUB_REPO_CHANGED', file: null }] },
+    ], lockPath);
+    const [r1, r2] = sarif.runs[0].results;
+    assert.deepStrictEqual(r1.locations[0].physicalLocation.region, { startLine: 9, endLine: 13 });
+    assert.strictEqual(r1.level, 'error');
+    assert.strictEqual(r1.partialFingerprints.primaryLocationLineHash, fingerprint('TRUSTPUB_DOWNGRADE', 'foo', '2.0.0', null));
+    assert.deepStrictEqual(r2.locations[0].physicalLocation.region, { startLine: 1 });
+    assert.strictEqual(r2.level, 'error');
+    assert.ok(sarif.runs[0].tool.driver.rules.some((r) => r.id === 'TRUSTPUB_DOWNGRADE'));
+    assert.ok(sarif.runs[0].tool.driver.rules.some((r) => r.id === 'TRUSTPUB_REPO_CHANGED'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// --- config + trustpub ------------------------------------------------------
+test('config.userAgent stays synced with package.json version', () => {
+  assert.ok(config.userAgent.startsWith(`cargo-witness/${pkg.version} `), config.userAgent);
+});
+
+test('normalizeTrustpub and attestedAnchor handle GitHub, GitLab, and category alias', () => {
+  const gh = normalizeTrustpub({ provider: 'GitHub', repository: 'Acme/Crate', run_id: '12', sha: 'abc123' });
+  assert.strictEqual(gh.provider, 'github');
+  assert.strictEqual(gh.repository, 'Acme/Crate');
+  assert.strictEqual(gh.repoKey, 'github:acme/crate');
+  assert.strictEqual(gh.url, 'https://github.com/Acme/Crate');
+  assert.strictEqual(gh.runId, '12');
+
+  const gl = normalizeTrustpub({ category: 'gitlab', project_path: '/group/sub/crate/', job_id: 99, sha: 'def456' });
+  assert.strictEqual(gl.provider, 'gitlab');
+  assert.strictEqual(gl.repository, 'group/sub/crate');
+  assert.strictEqual(gl.repoKey, 'gitlab:group/sub/crate');
+  assert.strictEqual(gl.url, 'https://gitlab.com/group/sub/crate');
+  assert.strictEqual(gl.runId, '99');
+
+  assert.deepStrictEqual(attestedAnchor({ provider: 'gitlab', project_path: 'acme/gl', sha: 's1' }).attestedRepo, 'https://gitlab.com/acme/gl');
+  assert.strictEqual(normalizeTrustpub({ provider: 'github' }), null);
+  assert.strictEqual(normalizeTrustpub(null), null);
+});
+
+test('evaluateTrustpubHistory detects downgrade and repo change while avoiding false positives', () => {
+  const gh = { provider: 'github', repository: 'acme/foo' };
+  const gl = { category: 'gitlab', project_path: 'acme/foo' };
+
+  // Downgrade from GitHub OIDC to manual token
+  const down = evaluateTrustpubHistory(
+    [
+      { num: '1.1.0', yanked: false, created_at: '2026-02-01T00:00:00Z', trustpub_data: null },
+      { num: '1.0.0', yanked: false, created_at: '2026-01-01T00:00:00Z', trustpub_data: gh },
+    ],
+    '1.1.0',
+    null,
+    '2026-02-01T00:00:00Z'
+  );
+  assert.strictEqual(down.length, 1);
+  assert.strictEqual(down[0].flag, 'TRUSTPUB_DOWNGRADE');
+
+  // Repo/provider change GitHub -> GitLab
+  const changed = evaluateTrustpubHistory(
+    [
+      { num: '1.0.0', yanked: false, created_at: '2026-01-01T00:00:00Z', trustpub_data: gh },
+    ],
+    '1.1.0',
+    gl,
+    '2026-02-01T00:00:00Z'
+  );
+  assert.strictEqual(changed.length, 1);
+  assert.strictEqual(changed[0].flag, 'TRUSTPUB_REPO_CHANGED');
+
+  // Same repo with different casing -> clean
+  assert.deepStrictEqual(
+    evaluateTrustpubHistory(
+      [{ num: '1.0.0', yanked: false, created_at: '2026-01-01T00:00:00Z', trustpub_data: gh }],
+      '1.1.0',
+      { provider: 'GITHUB', repository: 'ACME/FOO' },
+      '2026-02-01T00:00:00Z'
+    ),
+    []
+  );
+
+  // Yanked prior OIDC version and future OIDC version are ignored
+  assert.deepStrictEqual(
+    evaluateTrustpubHistory(
+      [
+        { num: '1.0.0', yanked: true, created_at: '2026-01-01T00:00:00Z', trustpub_data: gh },
+        { num: '2.0.0', yanked: false, created_at: '2026-03-01T00:00:00Z', trustpub_data: gh },
+      ],
+      '1.1.0',
+      null,
+      '2026-02-01T00:00:00Z'
+    ),
+    []
+  );
+
+  // Normal non-OIDC crate -> clean
+  assert.deepStrictEqual(
+    evaluateTrustpubHistory(
+      [{ num: '1.0.0', yanked: false, created_at: '2026-01-01T00:00:00Z', trustpub_data: null }],
+      '1.1.0',
+      null,
+      '2026-02-01T00:00:00Z'
+    ),
+    []
+  );
+
+  // Missing created_at falls back to semver ordering
+  const semverDown = evaluateTrustpubHistory(
+    [{ num: '1.0.0', yanked: false, trustpub_data: gl }],
+    '1.0.1',
+    null,
+    null
+  );
+  assert.strictEqual(semverDown[0].flag, 'TRUSTPUB_DOWNGRADE');
 });
 
 // --- diff algorithm --------------------------------------------------------

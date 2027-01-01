@@ -1,7 +1,7 @@
 'use strict';
 const path = require('path');
 const { parseCargoLock, isCratesIoSource } = require('./cargo-lock');
-const { fetchCrate, fetchCrateMeta } = require('./fetcher');
+const { fetchCrate, fetchCrateMeta, attestedAnchor, trustpubHistoryFindings } = require('./fetcher');
 const { fetchGitTree } = require('./git-tree');
 const { diff, pushFlag } = require('./differ');
 const { scanCrateBuildInputs, confirmContentSuspects } = require('./build-inputs');
@@ -87,11 +87,12 @@ async function runScan(opts = {}) {
 
   const treeCache = new Map();
   const blobCache = new Map();
+  const historyCache = new Map();
   const state = { gitRateLimited: false, suppressed: 0 };
   const publishAge = opts.publishAge || null;
 
   const results = await pool(todo, concurrency, (p) =>
-    checkOne(p, { db, log, treeCache, blobCache, state, allowRules, publishAge }).catch((e) => {
+    checkOne(p, { db, log, treeCache, blobCache, historyCache, state, allowRules, publishAge }).catch((e) => {
       log(`  [error] ${p.name}@${p.version}: ${e.message}`);
       return { ...p, status: 'ERROR', error: e.message, flags: [] };
     })
@@ -333,16 +334,13 @@ async function checkOne(p, ctx) {
 }
 
 async function compareArtifact(p, ctx, meta, age) {
-  const { db, log, treeCache, blobCache, state } = ctx;
+  const { db, log, treeCache, blobCache, historyCache, state } = ctx;
   const label = `${p.name}@${p.version}`;
 
   const crate = await fetchCrate(p.name, p.version, { meta });
   try {
     // Trusted Publishing (OIDC) attested record — strongest anchor, unforgeable.
-    const tp = crate.trustpub;
-    const attestedSha = tp && tp.sha ? tp.sha : undefined;
-    const attestedRepo =
-      tp && tp.provider === 'github' && tp.repository ? `https://github.com/${tp.repository}` : undefined;
+    const { attestedSha, attestedRepo } = attestedAnchor(crate.trustpub);
     const vcsSha = crate.vcsInfo ? crate.vcsInfo.sha1 : undefined;
 
     // Git tree (cached per repo+commit — workspace siblings from the same commit
@@ -404,8 +402,12 @@ async function compareArtifact(p, ctx, meta, age) {
       }
     }
 
-    // TRUSTED_PUBLISH (info) — positive assurance; verified against attested sha.
-    if (tp && tp.sha) pushFlag(flags, 'TRUSTED_PUBLISH', String(tp.sha).slice(0, 7));
+    // TRUSTED_PUBLISH (info) - positive assurance; verified against attested sha.
+    if (attestedSha) pushFlag(flags, 'TRUSTED_PUBLISH', attestedSha.slice(0, 7));
+
+    // Cross-version OIDC checks: downgrade to manual token or changed repo/provider.
+    const tpFindings = await trustpubHistoryFindings(p.name, p.version, meta, historyCache);
+    for (const f of tpFindings) pushFlag(flags, f.flag, f.file, f.detail);
 
     // VCS_MISMATCH (info) — self-reported publish commit disagrees with the
     // attested one. Advisory; the file diff (against the attested sha) is the

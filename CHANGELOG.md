@@ -5,6 +5,50 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2027-01-01
+
+### Added
+
+- **Trusted Publishing downgrade, repo-change, and GitLab OIDC parity (`TRUSTPUB_DOWNGRADE`, `TRUSTPUB_REPO_CHANGED`, HIGH).**
+  `src/fetcher.js` normalizes `trustpub_data` across `provider`/`category` and
+  `repository`/`project_path` (`run_id`/`job_id`) aliases, resolving both GitHub
+  and GitLab attested repository URLs. A cached, non-fatal crate-level history
+  lookup (`GET /api/v1/crates/<name>`) compares each audited version against the
+  most recent prior non-yanked Trusted Publishing release and emits
+  `TRUSTPUB_DOWNGRADE` when OIDC drops back to a manual API token or
+  `TRUSTPUB_REPO_CHANGED` when the normalized `(provider, repository)` changes.
+  Surfaced across `--scan`, `--ci`, `--diff`, `--report`, SARIF, and Action
+  summaries.
+- **Multi-commit PR base-ref diffing (`--base <ref>` and `base-ref` Action input).**
+  Replaces `--ci`'s hardcoded `git diff HEAD~1` line loop with full
+  `parseCargoLockText` set comparison against `git show <baseRef>:<lockPath>`,
+  fixing `pendingName` context pairing, handling parallel versions cleanly, and
+  returning all registry packages when the lockfile did not exist at `baseRef`.
+  The GitHub Action resolves `base-ref` from input,
+  `github.event.pull_request.base.sha` (`GITHUB_EVENT_PATH`),
+  `origin/${GITHUB_BASE_REF}`, or `HEAD~1`.
+- **Exact `Cargo.lock` SARIF locations and `partialFingerprints`.**
+  `src/sarif.js` maps each `(name, version)` to its `[[package]]` block
+  `region: { startLine, endLine }` (falling back to `{ startLine: 1 }`) and
+  attaches deterministic `partialFingerprints.primaryLocationLineHash`
+  (`sha256(ruleId:name@version:file)`).
+- **Regression tests:** added coverage for Dockerfile Node major alignment with
+  `engines.node`, `config.userAgent` version sync, GitLab OIDC and downgrade/repo-change
+  history checks, cached/non-fatal history lookup, multi-commit git fixtures with
+  `--base` and `resolveBaseRef`, and parallel-version SARIF line/fingerprint
+  output (10 suites, 207 assertions).
+
+### Fixed
+
+- **Dockerfile base image upgraded to Node 22.** Both builder and final stages in
+  `Dockerfile` moved from `node:20-slim` to `node:22-slim`, matching
+  `package.json` `engines.node` and avoiding the `better-sqlite3@13` exit-139
+  segfault on Node 20.
+- **Version sync and stale comment cleanup.** `src/config.js` now reads the
+  `userAgent` version dynamically from `package.json` instead of hardcoding
+  `cargo-witness/1.5`. Fixed the stale native-bundle comment in `src/action.js`
+  and rebuilt `dist/action.js` with `ncc 0.45.1` to match CI.
+
 ## [1.7.1] - 2026-12-21
 
 ### Changed

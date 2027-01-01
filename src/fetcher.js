@@ -124,10 +124,189 @@ async function fetchCrateMeta(name, version, { absent404 = true } = {}) {
     // ISO timestamp the API returned so age is always recomputed at evaluation
     // time; a derived age cached in the store would go stale immediately.
     createdAt: v.created_at || null,
-    // Trusted Publishing (OIDC) record set by crates.io — cannot be forged by
-    // the publisher. { provider, repository, run_id, sha } or null.
+    // Trusted Publishing (OIDC) record set by crates.io. Cannot be forged by
+    // the publisher. GitHub uses { provider, repository, run_id, sha }; GitLab
+    // uses { provider, project_path, job_id, sha }; `category` aliases `provider`.
     trustpub: v.trustpub_data || null,
   };
+}
+
+function asNonEmptyString(v) {
+  if (typeof v === 'string') {
+    const t = v.trim();
+    return t || null;
+  }
+  if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  return null;
+}
+
+/**
+ * Normalize crates.io `trustpub_data` across GitHub, GitLab, and `category`
+ * alias shapes. Returns null when provider/category or repository/project_path
+ * is missing.
+ */
+function normalizeTrustpub(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const provider = asNonEmptyString(raw.provider) || asNonEmptyString(raw.category);
+  const repository = asNonEmptyString(raw.repository) || asNonEmptyString(raw.project_path);
+  if (!provider || !repository) return null;
+  const normProvider = provider.toLowerCase();
+  const normRepo = repository.replace(/^\/+|\/+$/g, '');
+  if (!normRepo) return null;
+  const url =
+    normProvider === 'github' ? `https://github.com/${normRepo}` :
+    normProvider === 'gitlab' ? `https://gitlab.com/${normRepo}` :
+    undefined;
+  const runId = asNonEmptyString(raw.run_id) || asNonEmptyString(raw.job_id);
+  const sha = asNonEmptyString(raw.sha);
+  return {
+    provider: normProvider,
+    repository: normRepo,
+    repoKey: `${normProvider}:${normRepo.toLowerCase()}`,
+    url,
+    sha,
+    runId,
+  };
+}
+
+/** Extract attested git anchor info from raw crates.io `trustpub_data`. */
+function attestedAnchor(rawTrustpub) {
+  const trustpub = normalizeTrustpub(rawTrustpub);
+  const attestedSha = asNonEmptyString(rawTrustpub && rawTrustpub.sha) || undefined;
+  const attestedRepo = trustpub && trustpub.url ? trustpub.url : undefined;
+  return { trustpub, attestedSha, attestedRepo };
+}
+
+/**
+ * Fetch crate-level version history from `GET /api/v1/crates/<name>`.
+ * Cached per crate name for the duration of a run and non-fatal on failure.
+ */
+async function fetchCrateHistory(name, cache) {
+  if (cache && cache.has(name)) return cache.get(name);
+  const pending = (async () => {
+    try {
+      const res = await fetchRetry(`${config.cratesApiBase}/crates/${encodeURIComponent(name)}`);
+      if (!res.ok) return null;
+      const data = await res.json();
+      return Array.isArray(data && data.versions) ? data.versions : null;
+    } catch {
+      return null;
+    }
+  })();
+  if (cache) cache.set(name, pending);
+  return pending;
+}
+
+function parseTimestamp(v) {
+  if (!v || typeof v !== 'string') return NaN;
+  return Date.parse(v);
+}
+
+function parseSemver(v) {
+  const m = String(v || '').match(/^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+.*)?$/);
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    pre: m[4] ? m[4].split('.') : null,
+  };
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  for (const k of ['major', 'minor', 'patch']) {
+    if (pa[k] !== pb[k]) return pa[k] - pb[k];
+  }
+  if (!pa.pre && !pb.pre) return 0;
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  const len = Math.max(pa.pre.length, pb.pre.length);
+  for (let i = 0; i < len; i++) {
+    const ia = pa.pre[i];
+    const ib = pb.pre[i];
+    if (ia === undefined) return -1;
+    if (ib === undefined) return 1;
+    if (ia === ib) continue;
+    const na = /^\d+$/.test(ia);
+    const nb = /^\d+$/.test(ib);
+    if (na && nb) return Number(ia) - Number(ib);
+    if (na) return -1;
+    if (nb) return 1;
+    return ia < ib ? -1 : 1;
+  }
+  return 0;
+}
+
+function isPriorVersion(candidate, targetVersion, targetMs) {
+  const candMs = parseTimestamp(candidate.created_at);
+  if (!Number.isNaN(candMs) && !Number.isNaN(targetMs)) {
+    if (candMs !== targetMs) return candMs < targetMs;
+  }
+  const cmp = compareSemver(candidate.num, targetVersion);
+  return cmp !== null && cmp < 0;
+}
+
+/**
+ * Compare the audited version's `trustpub_data` against the most recent prior
+ * non-yanked version that used Trusted Publishing.
+ */
+function evaluateTrustpubHistory(versions, version, rawTrustpub, currentCreatedAt) {
+  if (!Array.isArray(versions) || versions.length === 0) return [];
+  const current = normalizeTrustpub(rawTrustpub);
+
+  let targetMs = parseTimestamp(currentCreatedAt);
+  if (Number.isNaN(targetMs)) {
+    const self = versions.find((v) => v && v.num === version);
+    targetMs = self ? parseTimestamp(self.created_at) : NaN;
+  }
+
+  const prior = versions
+    .filter((v) => v && typeof v.num === 'string' && v.num !== version && !v.yanked && isPriorVersion(v, version, targetMs))
+    .sort((a, b) => {
+      const ma = parseTimestamp(a.created_at);
+      const mb = parseTimestamp(b.created_at);
+      if (!Number.isNaN(ma) && !Number.isNaN(mb) && ma !== mb) return mb - ma;
+      const cmp = compareSemver(b.num, a.num);
+      return cmp === null ? 0 : cmp;
+    });
+
+  let prev = null;
+  let prevTp = null;
+  for (const v of prior) {
+    const tp = normalizeTrustpub(v.trustpub_data);
+    if (tp) { prev = v; prevTp = tp; break; }
+  }
+  if (!prevTp) return [];
+
+  if (!current) {
+    return [{
+      flag: 'TRUSTPUB_DOWNGRADE',
+      file: null,
+      detail:
+        `previous version ${prev.num} used OIDC Trusted Publishing ` +
+        `(${prevTp.provider}:${prevTp.repository}), but ${version} has no ` +
+        'trustpub_data (dropped to manual API token).',
+    }];
+  }
+  if (prevTp.repoKey !== current.repoKey) {
+    return [{
+      flag: 'TRUSTPUB_REPO_CHANGED',
+      file: null,
+      detail:
+        `OIDC Trusted Publishing source changed from ${prevTp.provider}:${prevTp.repository} ` +
+        `(${prev.num}) to ${current.provider}:${current.repository} (${version}).`,
+    }];
+  }
+  return [];
+}
+
+/** Lookup crate history (cached, non-fatal) and return any trustpub findings. */
+async function trustpubHistoryFindings(name, version, meta, cache) {
+  const versions = await fetchCrateHistory(name, cache);
+  return evaluateTrustpubHistory(versions, version, meta && meta.trustpub, meta && meta.createdAt);
 }
 
 async function downloadTo(url, dest) {
@@ -192,4 +371,14 @@ function listFilesWithSha(root, prefix) {
   return out;
 }
 
-module.exports = { fetchCrate, fetchCrateMeta, gitBlobSha, UA };
+module.exports = {
+  fetchCrate,
+  fetchCrateMeta,
+  fetchCrateHistory,
+  normalizeTrustpub,
+  attestedAnchor,
+  evaluateTrustpubHistory,
+  trustpubHistoryFindings,
+  gitBlobSha,
+  UA,
+};

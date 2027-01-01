@@ -1,6 +1,6 @@
 'use strict';
 const path = require('path');
-const { fetchCrate, fetchCrateMeta } = require('./fetcher');
+const { fetchCrate, fetchCrateMeta, attestedAnchor, trustpubHistoryFindings } = require('./fetcher');
 const { fetchGitTree } = require('./git-tree');
 const { diff, pushFlag } = require('./differ');
 const { scanCrateBuildInputs, confirmContentSuspects } = require('./build-inputs');
@@ -45,16 +45,24 @@ async function inspectDiff(name, version, { log = console.log, publishAge = null
 
   const crate = await fetchCrate(name, version, { meta });
   try {
-    const tp = crate.trustpub;
-    const attestedSha = tp && tp.sha ? tp.sha : undefined;
-    const attestedRepo = tp && tp.provider === 'github' && tp.repository ? `https://github.com/${tp.repository}` : undefined;
+    const { attestedSha, attestedRepo } = attestedAnchor(crate.trustpub);
     const vcsSha = crate.vcsInfo ? crate.vcsInfo.sha1 : undefined;
+    const tpFindings = await trustpubHistoryFindings(name, version, meta);
 
     const tree = await fetchGitTree(crate.repository, name, version, { vcsSha, attestedSha, attestedRepo });
 
     if (!tree.gitFiles) {
+      const noGitFlags = [];
+      for (const f of tpFindings) {
+        pushFlag(noGitFlags, f.flag, f.file, f.detail);
+        log(`${C.red}● ${f.flag}${C.reset}`);
+        if (f.detail) log(`${C.dim}  ${f.detail}${C.reset}`);
+      }
       log(`${C.yellow}No comparable source found (repository=${crate.repository || 'none'}). Nothing to diff.${C.reset}`);
-      return { status: 'NO_GIT_TAG' };
+      return {
+        status: isSuspicious(noGitFlags) ? 'SUSPICIOUS' : 'NO_GIT_TAG',
+        flags: noGitFlags,
+      };
     }
     const anchor =
       tree.refKind === 'attested' ? `attested commit ${short(tree.ref)} (OIDC)` :
@@ -91,6 +99,7 @@ async function inspectDiff(name, version, { log = console.log, publishAge = null
       }
     }
     const flags = [...result.flags, ...manifest.flags];
+    for (const f of tpFindings) pushFlag(flags, f.flag, f.file, f.detail);
 
     const { confirmed } = await confirmContentSuspects({
       suspects: result.contentSuspects,
