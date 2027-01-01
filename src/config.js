@@ -1,5 +1,7 @@
 'use strict';
 
+const { version } = require('../package.json');
+
 /**
  * Endpoint base URLs. Overridable via env so the offline integration test can
  * point them at a local mock server. Trailing slashes are trimmed.
@@ -25,7 +27,7 @@ const config = {
   giteaApiBase: trim(process.env.CARGO_WITNESS_GITEA_API) || null,
   giteaRawBase: trim(process.env.CARGO_WITNESS_GITEA_RAW) || null,
 
-  userAgent: 'cargo-witness/1.5 (github.com/Booyaka101/cargo-witness)',
+  userAgent: `cargo-witness/${version} (github.com/Booyaka101/cargo-witness)`,
 };
 
 module.exports = { config };

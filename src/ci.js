@@ -1,30 +1,32 @@
 'use strict';
 const fs = require('fs');
+const path = require('path');
 const cp = require('child_process');
 const { runScan } = require('./scanner');
-const { parseCargoLock, isCratesIoSource } = require('./cargo-lock');
+const { parseCargoLock, parseCargoLockText, isCratesIoSource } = require('./cargo-lock');
 const { loadAllowlist } = require('./allowlist');
 const { toSarif } = require('./sarif');
 const { maxSeverity, atLeast } = require('./severity');
 
 /**
- * STEP 8 (--ci) — CI mode.
+ * STEP 8 (--ci) - CI mode.
  *
- * Uses `git diff HEAD~1 -- {lockPath}` to find newly ADDED packages (added
- * lines beginning with `name = "..."`), scans only those, prints a JSON report
- * to stdout, and exits 1 if any are SUSPICIOUS.
+ * Compares the registry package sets of `git show {baseRef}:{lockPath}` and the
+ * current `lockPath` (default baseRef: `HEAD~1`), scans only newly added
+ * packages, prints a JSON report to stdout, and exits 1 if any are SUSPICIOUS.
  *
  * @returns {Promise<{exitCode:number, report:object}>}
  */
 async function runCi(lockPath = 'Cargo.lock', {
   concurrency = 5, store, sarif, configPath, failOn = 'medium', recheck = true,
-  publishAge = null,
+  publishAge = null, baseRef = 'HEAD~1',
 } = {}) {
+  const effectiveBase = baseRef || 'HEAD~1';
   // The lockfile diff yields only name+version, so carry each package's
   // `source` over from the lockfile itself: without it an added alternate-
   // registry crate would be probed against crates.io, where a 404 means
   // nothing.
-  const added = withLockfileSource(diffAddedPackages(lockPath), lockPath);
+  const added = withLockfileSource(diffAddedPackages(lockPath, { baseRef: effectiveBase }), lockPath);
 
   // The store is injected by the caller: the CLI passes a persistent SQLite
   // store; the GitHub Action passes a pure-JS in-memory store so its bundle
@@ -79,6 +81,7 @@ async function runCi(lockPath = 'Cargo.lock', {
 
   const report = {
     lockPath,
+    baseRef: effectiveBase,
     addedPackages: added,
     scanned,
     suspicious,
@@ -117,48 +120,91 @@ function withLockfileSource(added, lockPath) {
 }
 
 /**
- * Parse newly added registry packages from the lockfile diff.
- * We look for added lines of the form `+name = "..."` and pair each with the
- * `+version = "..."` that follows it within the same added [[package]] block.
+ * Resolve the base git ref for Action CI diffs: explicit input, then
+ * `github.event.pull_request.base.sha` from `GITHUB_EVENT_PATH`, then
+ * `origin/${GITHUB_BASE_REF}`, falling back to `HEAD~1`.
  */
-function diffAddedPackages(lockPath) {
-  let diff = '';
+function resolveBaseRef({ explicit, env = process.env } = {}) {
+  if (explicit) return explicit;
+  if (env.GITHUB_EVENT_PATH) {
+    try {
+      const ev = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+      const sha = ev && ev.pull_request && ev.pull_request.base && ev.pull_request.base.sha;
+      if (typeof sha === 'string' && sha.trim()) return sha.trim();
+    } catch {
+      /* ignore missing/unreadable event payload and fall through */
+    }
+  }
+  if (env.GITHUB_BASE_REF && env.GITHUB_BASE_REF.trim()) {
+    return `origin/${env.GITHUB_BASE_REF.trim()}`;
+  }
+  return 'HEAD~1';
+}
+
+function repoRelativeLockPath(lockPath) {
   try {
-    diff = cp.execFileSync('git', ['diff', 'HEAD~1', '--', lockPath], {
+    const top = cp.execFileSync('git', ['rev-parse', '--show-toplevel'], {
       encoding: 'utf8',
-    });
-  } catch (e) {
-    // No git history / not a repo / no previous commit → nothing added.
-    process.stderr.write(
-      `cargo-witness --ci: could not run git diff (${e.message.split('\n')[0]}). Treating as no changes.\n`
-    );
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (top) return path.relative(top, path.resolve(lockPath)).split(path.sep).join('/');
+  } catch {
+    /* fallback below */
+  }
+  return String(lockPath).replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+/**
+ * Compare parsed Cargo.lock package sets at `baseRef` vs current `lockPath`.
+ * Eliminates diff-hunk context parsing bugs and handles parallel versions cleanly.
+ *
+ * @param {string} lockPath
+ * @param {{baseRef?:string}} [opts]
+ * @returns {Array<{name:string, version:string}>}
+ */
+function diffAddedPackages(lockPath, { baseRef = 'HEAD~1' } = {}) {
+  const ref = baseRef || 'HEAD~1';
+  let currentPkgs;
+  try {
+    currentPkgs = parseCargoLock(lockPath);
+  } catch {
     return [];
   }
 
-  const added = [];
-  const lines = diff.split(/\r?\n/);
-  let pendingName = null;
-  for (const line of lines) {
-    if (!line.startsWith('+') || line.startsWith('+++')) {
-      // A context/removed line ends any half-parsed package entry only if it
-      // is a package boundary; otherwise keep pendingName so name/version that
-      // straddle unchanged `source =` lines still pair up.
-      continue;
-    }
-    const body = line.slice(1).trim();
-    const nameM = body.match(/^name\s*=\s*"([^"]+)"/);
-    if (nameM) {
-      pendingName = nameM[1];
-      continue;
-    }
-    const verM = body.match(/^version\s*=\s*"([^"]+)"/);
-    if (verM && pendingName) {
-      added.push({ name: pendingName, version: verM[1] });
-      pendingName = null;
+  const gitLockPath = repoRelativeLockPath(lockPath);
+  let baseText = '';
+  try {
+    baseText = cp.execFileSync('git', ['show', `${ref}:${gitLockPath}`], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (e) {
+    // Distinguish a newly introduced lockfile (ref exists, file absent at ref)
+    // from an invalid ref / non-repo / shallow checkout.
+    try {
+      cp.execFileSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      baseText = '';
+    } catch {
+      process.stderr.write(
+        `cargo-witness --ci: could not resolve git base ref ${ref} (${e.message.split('\n')[0]}). Treating as no changes.\n`
+      );
+      return [];
     }
   }
 
+  const baseSet = new Set(parseCargoLockText(baseText).map((p) => `${p.name}@${p.version}`));
+  const seen = new Set();
+  const added = [];
+  for (const p of currentPkgs) {
+    const key = `${p.name}@${p.version}`;
+    if (baseSet.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    added.push({ name: p.name, version: p.version });
+  }
   return added;
 }
 
-module.exports = { runCi, diffAddedPackages };
+module.exports = { runCi, diffAddedPackages, resolveBaseRef };

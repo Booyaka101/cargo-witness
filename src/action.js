@@ -6,11 +6,11 @@
  * job summary + step outputs, and exits non-zero if any newly-added crate is
  * SUSPICIOUS so the workflow fails.
  *
- * Bundled to dist/action.js via `npm run build:action` (@vercel/ncc), which also
- * vendors the native better-sqlite3 binary. Logic lives here so it stays testable.
+ * Bundled to dist/action.js via `npm run build:action` (@vercel/ncc) without
+ * native modules (uses the in-memory store). Logic lives here so it stays testable.
  */
 const fs = require('fs');
-const { runCi } = require('./ci');
+const { runCi, resolveBaseRef } = require('./ci');
 const { createMemoryStore } = require('./store');
 const { parseDuration, DurationError, isAgeOnly } = require('./publish-age');
 
@@ -68,6 +68,7 @@ async function main() {
   const sarif = getInput('sarif', '');
   const failOn = getInput('fail-on', 'medium');
   const configPath = getInput('config', '') || undefined;
+  const baseRef = resolveBaseRef({ explicit: getInput('base-ref', '') });
 
   // Off unless the workflow asks for it, so an upgrade never changes a verdict.
   const minAge = getInput('min-publish-age', '');
@@ -94,6 +95,7 @@ async function main() {
     failOn,
     configPath,
     publishAge,
+    baseRef,
   });
 
   if (sarif) console.log(`cargo-witness: SARIF written to ${sarif}`);

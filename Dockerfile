@@ -4,7 +4,7 @@
 # better-sqlite3 compiles a native addon, so the build stage needs a
 # toolchain (python3, make, g++). Keeping this in a separate stage means the
 # final image does not carry the compilers.
-FROM node:20-slim AS builder
+FROM node:22-slim AS builder
 
 WORKDIR /app
 
@@ -16,7 +16,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 # ---- Final stage ---------------------------------------------------------
-FROM node:20-slim
+FROM node:22-slim
 
 ENV NODE_ENV=production
 WORKDIR /app

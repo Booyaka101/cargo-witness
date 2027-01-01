@@ -12,10 +12,13 @@ const fs = require('fs');
  * are skipped.
  *
  * @param {string} lockPath path to Cargo.lock
- * @param {{withSource?:boolean}} [opts] include each package's `source` string
- *        (used by the scanner to keep crates.io absence probing off alternate
- *        registries). Off by default so the return shape stays stable.
- * @returns {Array<{name:string, version:string, source?:string}>}
+ * @param {{withSource?:boolean, withLocations?:boolean, includeAll?:boolean}} [opts]
+ *        `withSource` includes each package's `source` string (used by the
+ *        scanner to keep crates.io absence probing off alternate registries).
+ *        `withLocations` adds 1-based `{ startLine, endLine }` of the
+ *        `[[package]]` block. `includeAll` keeps non-registry packages too.
+ *        All default false so the return shape stays stable.
+ * @returns {Array<{name:string, version:string, source?:string, startLine?:number, endLine?:number}>}
  */
 function parseCargoLock(lockPath, opts = {}) {
   let text;
@@ -30,25 +33,42 @@ function parseCargoLock(lockPath, opts = {}) {
     }
     throw e;
   }
-  const lines = text.split(/\r?\n/);
+  return parseCargoLockText(text, opts);
+}
+
+/**
+ * Parse Cargo.lock TOML text into package records.
+ *
+ * @param {string} text raw Cargo.lock contents
+ * @param {{withSource?:boolean, withLocations?:boolean, includeAll?:boolean}} [opts]
+ * @returns {Array<{name:string, version:string, source?:string, startLine?:number, endLine?:number}>}
+ */
+function parseCargoLockText(text, opts = {}) {
+  const lines = String(text).split(/\r?\n/);
 
   const packages = [];
-  let cur = null; // {name, version, source}
+  let cur = null; // {name, version, source, startLine, endLine}
 
   const flush = () => {
-    if (cur && cur.name && cur.version && cur.source && cur.source.includes('registry+')) {
+    const isRegistry = cur && cur.source && cur.source.includes('registry+');
+    if (cur && cur.name && cur.version && (opts.includeAll || isRegistry)) {
       const p = { name: cur.name, version: cur.version };
-      if (opts.withSource) p.source = cur.source;
+      if (opts.withSource && cur.source) p.source = cur.source;
+      if (opts.withLocations) {
+        p.startLine = cur.startLine;
+        p.endLine = cur.endLine;
+      }
       packages.push(p);
     }
     cur = null;
   };
 
-  for (const raw of lines) {
-    const line = raw.trim();
+  for (let i = 0; i < lines.length; i++) {
+    const lineno = i + 1;
+    const line = lines[i].trim();
     if (line === '[[package]]') {
       flush();
-      cur = { name: null, version: null, source: null };
+      cur = { name: null, version: null, source: null, startLine: lineno, endLine: lineno };
       continue;
     }
     // A new top-level table other than [[package]] ends the current package.
@@ -57,6 +77,7 @@ function parseCargoLock(lockPath, opts = {}) {
       continue;
     }
     if (!cur) continue;
+    if (line !== '') cur.endLine = lineno;
 
     if (line.startsWith('name = ')) {
       cur.name = parseTomlString(line.slice('name = '.length));
@@ -89,4 +110,4 @@ function isCratesIoSource(source) {
   return /github\.com\/rust-lang\/crates\.io-index|index\.crates\.io/.test(String(source));
 }
 
-module.exports = { parseCargoLock, isCratesIoSource };
+module.exports = { parseCargoLock, parseCargoLockText, isCratesIoSource };

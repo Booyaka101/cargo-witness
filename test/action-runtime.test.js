@@ -145,16 +145,16 @@ check('validate-action does not narrow a runtime the schema already accepts', ()
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
+// The floor of a range is the lowest major any of its `||` branches allows.
+const floorOf = (range) => Math.min(...String(range).split('||').map((alt) => {
+  const m = alt.match(/\d+/);
+  return m ? Number(m[0]) : 0;
+}));
+
 check('engines.node is not below what our dependencies require', () => {
   // better-sqlite3 is a native module. On a Node it does not support it does not
   // throw, it segfaults, which reads as a phantom crash rather than a bad
   // install. Claiming a floor lower than any dependency's is how that happens.
-
-  // The floor of a range is the lowest major any of its `||` branches allows.
-  const floorOf = (range) => Math.min(...String(range).split('||').map((alt) => {
-    const m = alt.match(/\d+/);
-    return m ? Number(m[0]) : 0;
-  }));
   assert.strictEqual(floorOf('>=22'), 22);
   assert.strictEqual(floorOf('^22 || ^24'), 22);
   assert.strictEqual(floorOf('>=20.11.0'), 20);
@@ -167,6 +167,20 @@ check('engines.node is not below what our dependencies require', () => {
     const theirs = require(`${dep}/package.json`).engines?.node;
     if (!theirs) continue; // no declared floor is no constraint
     assert.ok(floorOf(ours) >= floorOf(theirs), `package.json says node ${ours} but ${dep} needs ${theirs}`);
+  }
+});
+
+check('Dockerfile FROM node stages satisfy package.json engines.node', () => {
+  const dockerfile = fs.readFileSync(path.join(__dirname, '..', 'Dockerfile'), 'utf8');
+  const ours = require('../package.json').engines.node;
+  const minMajor = floorOf(ours);
+  const matches = [...dockerfile.matchAll(/^FROM\s+node:(\d+)/gim)];
+  assert.ok(matches.length >= 2, `expected builder and final node stages in Dockerfile, got ${matches.length}`);
+  for (const m of matches) {
+    assert.ok(
+      Number(m[1]) >= minMajor,
+      `Dockerfile stage "${m[0]}" is below package.json engines.node floor ${minMajor} (${ours})`
+    );
   }
 });
 
